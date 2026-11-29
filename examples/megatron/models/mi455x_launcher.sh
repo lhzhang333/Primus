@@ -13,8 +13,9 @@
 #
 # A launch script calls the functions in the order they are defined here and
 # keeps its model's settings and its `primus-cli direct` command line.
-# Platform settings that every MI455X run needs are not here but in
-# runner/helpers/envs/MI455X.sh, which primus-cli loads.
+# What only these launch scripts choose (Triton expert scheduling off, no core files) is passed by
+# mi455x_env_args; runner/helpers/envs/MI455X.sh, which primus-cli loads for every MI455X run, is not
+# changed by them.
 ###############################################################################
 
 # Variables every launch script forwards into the container (shell patterns), besides the single-node
@@ -142,7 +143,7 @@ mi455x_turbo_has() {
 
 # mi455x_patch_triton: Triton 3.8 turns on AMDGPU expert scheduling for gfx1250, which makes Triton
 # kernels fault or return NaN at random. TRITON_HIP_USE_EXPERT_SCHEDULING=0
-# (runner/helpers/envs/MI455X.sh, unless the caller set it) turns it off when a kernel is compiled,
+# (mi455x_env_args; the GPT-OSS script exports it) turns it off when a kernel is compiled,
 # but Inductor loads kernels from its own cache without compiling them; changing Triton's default
 # also invalidates that cache. PATCH_TRITON_EXPERT_SCHEDULING=0 skips the patch. The patch script
 # exits 2 when there is nothing to do and 1 when it cannot patch (not root).
@@ -158,15 +159,21 @@ mi455x_env_args() {
     if [[ -z "${HIPBLASLT_TUNING_OVERRIDE_FILE}" ]]; then
         unset HIPBLASLT_TUNING_OVERRIDE_FILE
     fi
+    # TRITON_HIP_USE_EXPERT_SCHEDULING=0: see mi455x_patch_triton. HSA_COREDUMP_PATTERN=/dev/null: a GPU fault
+    # otherwise writes a multi-GB core file per rank into the working directory. Both are set here, for the
+    # scripts that use this library, and not in runner/helpers/envs/MI455X.sh: that file applies to every MI455X
+    # run, and other recipes choose differently (the Muse Spark script runs Triton's own default).
     ENV_ARGS=(
         --env PRIMUS_GPU_MODEL=MI455X
         --env NNODES=1
         --env GPUS_PER_NODE="${GPUS_PER_NODE}"
         --env HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
+        --env TRITON_HIP_USE_EXPERT_SCHEDULING=0
     )
     for kv in "$@"; do
         ENV_ARGS+=(--env "${kv}")
     done
+    ENV_ARGS+=(--env HSA_COREDUMP_PATTERN=/dev/null)
     if [[ -n "${TURBO_DIR}" ]]; then
         # --env is applied after Primus builds PYTHONPATH, so this checkout comes first.
         ENV_ARGS+=(

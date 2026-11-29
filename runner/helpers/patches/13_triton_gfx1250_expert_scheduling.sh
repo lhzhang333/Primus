@@ -11,7 +11,7 @@
 #
 # Why: Triton 3.8 turns expert scheduling on for gfx1250 (and for no other
 # architecture), which makes Triton kernels fault or return NaN at random.
-# TRITON_HIP_USE_EXPERT_SCHEDULING=0 (the default in runner/helpers/envs/MI455X.sh)
+# TRITON_HIP_USE_EXPERT_SCHEDULING=0 (which those launch scripts set)
 # turns it off whenever Triton compiles a kernel, but Inductor loads kernels from
 # its own cache without compiling them. Making is_expert_scheduling_enabled()
 # return False changes Triton's default, which also invalidates that cache.
