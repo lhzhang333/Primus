@@ -2,7 +2,8 @@
 
 Llama-3.1-8B pretraining on MI455X (gfx1250): the full model (32 layers, hidden 4096, 32 query / 8 KV
 heads of dim 128), seq 8192, BF16, mock data, no activation recompute. Attention runs on Primus-Turbo's
-FlyDSL kernels and RMSNorm on Primus-Turbo. The config is
+FlyDSL kernels, RoPE on the packed QKV (Primus-Turbo's `fused_qkv_rope`), and RMSNorm and the cross entropy
+on Primus-Turbo. The config is
 `examples/megatron/configs/MI455X/llama3.1_8B-BF16-pretrain.yaml` and the launcher is
 `run_llama3.1_8b_mi455x.sh`: with `PRIMUS_LAUNCHER=container` (default) it starts a new container of
 `DOCKER_IMAGE` from the host and re-runs itself inside it; with `PRIMUS_LAUNCHER=direct` it runs inside
@@ -52,6 +53,9 @@ DOCKER_IMAGE=amdprimus/amdprimus:tas-20261019 TURBO_DIR=/path/to/Primus-Turbo \
   `PRIMUS_SEQ_LENGTH`; Megatron needs it to be at least the sequence length).
 - Feature switches: `USE_TURBO_ATTENTION`, `USE_TURBO_RMS_NORM`, `MOCK_DATA`.
 - `PRIMUS_TURBO_ATTN_BACKEND`: `flydsl` (default) or `triton`, see Attention backends below.
+- `PRIMUS_TURBO_FLYDSL_ROPE` (default `1`): the config applies RoPE to the packed QKV
+  (`fused_single_qkv_rope`), on Primus-Turbo's FlyDSL kernels; `0` leaves it to Transformer Engine's
+  fused QKV RoPE (not measured here).
 - `PROFILE=True` profiles iterations 6–7 (trace under `output/<team>/<user>/<exp>/tensorboard/`).
 - `PATCH_TRITON_EXPERT_SCHEDULING` (default `1`): see Triton expert scheduling below.
 - `HIPBLASLT_TUNING_OVERRIDE_FILE` (default: the file in `hipblaslt_tuning/`; empty: hipBLASLt's own
@@ -128,6 +132,24 @@ node than the tables above, inside a container (`PRIMUS_LAUNCHER=direct`), one r
 | 1 (GBS 4) | 963.7 | 34,000 | 1750 | 344.96 GiB | 10.1914 |
 | 4 (DP4, GBS 16) | 985.7 (985.8, 985.5) | 33,200 | 1711 | 276.04 GiB | 8.9748–8.9779 |
 
+**On `dev/mi455x_v8`.** 1 GPU (GBS 4), image `amdprimus/amdprimus:tas-20261201` with `PRIMUS_SKIP_PIP=1`,
+inside a container (`PRIMUS_LAUNCHER=direct`) with `TURBO_DIR` set, 10 iterations, mean of 3 runs that
+alternated between the rows. The rows compare with each other; the tables above are from other images and
+nodes. Each row adds one step:
+
+- `dev/mi455x_v8`: this example and Primus-Turbo as they were on that branch (Primus 5133b8269, Primus-Turbo
+  cca4ca13).
+- This config: no attention mask from the dataloader, Primus-Turbo's cross entropy, RoPE on the packed QKV.
+- Tile schedules: a Primus-Turbo whose causal head-dim-128 attention runs on generated tile schedules.
+- RoPE kernels: a Primus-Turbo that also has gfx1250 kernels for `fused_qkv_rope`.
+
+| Variant | ms/iter | Tokens/s/GPU | Gain | Peak memory/GPU | lm loss at iteration 10 |
+| --- | --- | --- | --- | --- | --- |
+| `dev/mi455x_v8` | 940.5 | 34,842 | | 344.9 GiB | 10.1900–10.1904 |
+| + this config | 910.9 | 35,974 | +3.2% | 316.0 GiB | 10.1891–10.1917 |
+| + attention on tile schedules | 815.0 | 40,207 | +15.4% | 308.0 GiB | 10.1891 |
+| + gfx1250 RoPE kernels | 812.7 | 40,320 | +15.7% | 308.0 GiB | 10.1904 |
+
 TE's unfused attention (`USE_TURBO_ATTENTION=False`) is not in the tables: without recompute it runs out of
 memory in the first iteration, and with `--recompute_granularity selective` it was about 4.5x slower than
 FlyDSL (both without the tuning file; see Attention backends below). With the defaults, an iteration on
@@ -149,6 +171,10 @@ Attention alone at this shape (b 4, seq 8192, 32/8 heads, causal; mean of 100 ca
 | Primus-Turbo Triton | 4.99 | 25.58 |
 | TE unfused | 44.36 | 41.66 |
 
+On `dev/mi455x_v8` with tas-20261201, each direction timed alone at the same shape: 1.13 ms forward and
+4.85 ms backward with that branch's FlyDSL kernels, 0.91 ms and 2.41 ms with the kernels on generated tile
+schedules.
+
 ## Known issues
 
 - **Attention backends.** The FlyDSL kernels (the default, `PRIMUS_TURBO_ATTN_BACKEND=flydsl`) take BF16
@@ -157,7 +183,13 @@ Attention alone at this shape (b 4, seq 8192, 32/8 heads, causal; mean of 100 ca
   tensors of at most 1 GiB each (`MBS` <= 16 at seq 8192 with 32 heads per GPU); with the backend set to
   `flydsl`, any other call raises `ValueError`. The fused backward measured here needs causal attention,
   query lengths that are multiples of 64 and KV lengths that are multiples of 128; other calls use the
-  deterministic two-kernel backward. With a
+  deterministic two-kernel backward. A Primus-Turbo that has the kernels on generated tile schedules (the
+  last rows of the `dev/mi455x_v8` table above) runs this example's attention on them instead: causal, head
+  dim 128, sequence lengths that are multiples of 64. Their backward stores dS between its two kernels,
+  about `MBS` x query heads x seq x seq bytes (8.0 GiB here), and keeps what it holds at once within
+  `PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB` MiB (default 5120) by running the KV heads in chunks, 2.0 GiB of dS
+  at the least here (smaller chunks would leave compute units idle); with a lower budget than that, or
+  without the memory, the call runs on the kernels above. With a
   Primus-Turbo that lacks those kernels (e.g. that of tas-20261019), every call
   raises that `ValueError`. Primus-Turbo's Triton attention (`PRIMUS_TURBO_ATTN_BACKEND=triton`) needs
   Triton's expert scheduling off (see Triton expert scheduling above): with it on, the Triton attention
@@ -169,8 +201,11 @@ Attention alone at this shape (b 4, seq 8192, 32/8 heads, causal; mean of 100 ca
   in the backward pass) makes it fit.
 - **Determinism.** The fused FlyDSL backward adds dQ with atomics, so dQ (and from there the loss) can
   differ between runs in the last bits (lm loss 10.1902 and 10.1903 at iteration 10 in the 1-GPU table); dK
-  and dV are reproducible. Primus passes Megatron's `deterministic_mode` to Primus-Turbo, which then runs
-  the deterministic two-kernel backward instead. Megatron's deterministic mode is not set up by this example
+  and dV are reproducible. The backward on generated tile schedules adds nothing with atomics: its dQ, dK
+  and dV are bitwise reproducible while the device has the memory for its dS (a call without it runs the
+  fused backward). Primus passes Megatron's `deterministic_mode` to Primus-Turbo, which then runs the
+  deterministic two-kernel backward instead, with or without the kernels on tile schedules. Megatron's
+  deterministic mode is not set up by this example
   and was not measured: it needs `--deterministic_mode True --cross_entropy_loss_fusion False`, `NCCL_ALGO`
   set to one of Megatron's all-reduce algorithms (e.g. `Ring`), and, checked by Primus on ROCm,
   `PRIMUS_DETERMINISTIC=1`, `TORCH_COMPILE_DISABLE=1` (which also turns off the compiled SwiGLU),

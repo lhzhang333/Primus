@@ -49,6 +49,8 @@ case "${PRIMUS_TURBO_ATTN_BACKEND,,}" in
         exit 2
         ;;
 esac
+# 1: the fused QKV RoPE of the config runs on Primus-Turbo's FlyDSL kernels; 0: on TE's
+export PRIMUS_TURBO_FLYDSL_ROPE=${PRIMUS_TURBO_FLYDSL_ROPE:-1}
 export MOCK_DATA=${MOCK_DATA:-True}
 export PROFILE=${PROFILE:-False}
 # hipBLASLt kernels tuned for this example's GEMMs (README.md), unless HIPBLASLT_TUNING_OVERRIDE_FILE
@@ -78,7 +80,8 @@ fi
 mi455x_patch_triton
 
 # ENV_ARGS: the MI455X options of `primus-cli direct`, with TURBO_DIR first on PYTHONPATH when set
-mi455x_env_args PRIMUS_TURBO_ATTN_BACKEND="${PRIMUS_TURBO_ATTN_BACKEND}"
+mi455x_env_args PRIMUS_TURBO_ATTN_BACKEND="${PRIMUS_TURBO_ATTN_BACKEND}" \
+    PRIMUS_TURBO_FLYDSL_ROPE="${PRIMUS_TURBO_FLYDSL_ROPE}"
 
 if [[ -n "${PRIMUS_RECOMPUTE_LAYER_IDS}" ]]; then
     # as a list: Primus reads a single id as an int
