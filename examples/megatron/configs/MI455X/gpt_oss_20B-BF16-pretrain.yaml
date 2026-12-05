@@ -6,8 +6,9 @@
 #
 # GPT-OSS 20B BF16 pretraining on 1 node of 4x MI455X (gfx1250).
 #
-# Full 24-layer model, EP4. Turbo Triton attention with learned sinks and a
-# 128-token sliding window on even layers; DeepEP is off.
+# Full 24-layer model, EP4. Turbo attention (the launch script picks the backend:
+# FlyDSL where Primus-Turbo has its gfx1250 kernels with the sink, else Triton) with
+# learned sinks and a 128-token sliding window on even layers; DeepEP is off.
 # Launcher, baseline and known issues: examples/megatron/models/gpt-oss/.
 ###############################################################################
 

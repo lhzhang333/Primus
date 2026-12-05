@@ -16,10 +16,17 @@
 # MODEL=20B  is the full 24-layer model, EP4, MBS8 / GBS64.
 # MODEL=120B is an 8-of-36-layer proxy, EP4, MBS1 / GBS8, full recompute.
 # Extra Megatron overrides go in EXTRA_ARGS, e.g. EXTRA_ARGS="--sink_sliding_window 128".
+# TURBO_DIR=<Primus-Turbo checkout built in place for DOCKER_IMAGE> runs with that Primus-Turbo
+# instead of the image's (README.md, "Attention").
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/../../../.." && pwd)"
+# relative to the caller's directory
+if [[ -n "${TURBO_DIR:-}" ]]; then
+  TURBO_DIR=$(realpath -e "${TURBO_DIR}")
+fi
+export TURBO_DIR=${TURBO_DIR:-}
 cd "${REPO}"
 # the container re-run and the Triton patch are common to the MI455X launch scripts
 # shellcheck source=examples/megatron/models/mi455x_launcher.sh
@@ -35,7 +42,7 @@ if [ "${PRIMUS_LAUNCHER}" = "container" ]; then
   echo "[gpt-oss] launching ${MODEL} in ${DOCKER_IMAGE}"
   SCRIPT="${HERE}/$(basename "${BASH_SOURCE[0]}")"
   # re-runs this script in the container with the variables named here; does not return
-  mi455x_launch gpt-oss-mi455x MODEL PRIMUS_TEAM PRIMUS_USER PRIMUS_EXP_NAME PRIMUS_EP HIP_VISIBLE_DEVICES \
+  mi455x_launch gpt-oss-mi455x MODEL TURBO_DIR PRIMUS_TEAM PRIMUS_USER PRIMUS_EXP_NAME PRIMUS_EP HIP_VISIBLE_DEVICES \
     GPUS_PER_NODE TRAIN_ITERS MBS GBS NUM_LAYERS CE_IMPL EXTRA_ARGS PATCH_TRITON_EXPERT_SCHEDULING \
     TRITON_HIP_USE_EXPERT_SCHEDULING PRIMUS_TURBO_ATTN_BACKEND HSA_COREDUMP_PATTERN HF_TOKEN \
     HIPBLASLT_TUNING_OVERRIDE_FILE --
@@ -48,8 +55,16 @@ export PRIMUS_GPU_MODEL=${PRIMUS_GPU_MODEL:-MI455X}
 # memory faults / NaN in Turbo Triton kernels. The env var alone misses Inductor kernels loaded from
 # an earlier run's cache, so Triton's default is also patched below (PATCH_TRITON_EXPERT_SCHEDULING=0 to skip).
 export TRITON_HIP_USE_EXPERT_SCHEDULING=${TRITON_HIP_USE_EXPERT_SCHEDULING:-0}
-# Turbo Triton attention, which the baseline in README.md uses.
-export PRIMUS_TURBO_ATTN_BACKEND=${PRIMUS_TURBO_ATTN_BACKEND:-triton}
+# Attention backend (README.md, "Attention"): Primus-Turbo's gfx1250 FlyDSL kernels when it has
+# them with the attention sink, else its Triton kernels, which the baseline in README.md uses.
+if [[ -z "${PRIMUS_TURBO_ATTN_BACKEND:-}" ]]; then
+  if [[ "$(mi455x_turbo_has attention.flydsl.mha.sink)" == True ]]; then
+    PRIMUS_TURBO_ATTN_BACKEND=flydsl
+  else
+    PRIMUS_TURBO_ATTN_BACKEND=triton
+  fi
+fi
+export PRIMUS_TURBO_ATTN_BACKEND
 # A GPU fault otherwise writes a multi-GB core file per rank into the working directory.
 export HSA_COREDUMP_PATTERN=${HSA_COREDUMP_PATTERN:-/dev/null}
 # hipBLASLt GEMM tuning for the hipBLASLt build in DOCKER_IMAGE (README.md, "GEMM tuning").
@@ -94,9 +109,19 @@ LOGDIR="${REPO}/output/${PRIMUS_TEAM}/${PRIMUS_USER}/${PRIMUS_EXP_NAME}"
 mkdir -p "${LOGDIR}"
 echo "[gpt-oss] model=${MODEL} gpus=${GPUS_PER_NODE} ep=${PRIMUS_EP} mbs=${MBS} gbs=${GBS} ce=${CE_IMPL} log=${LOGDIR}"
 echo "[gpt-oss] hipBLASLt tuning: ${HIPBLASLT_TUNING_OVERRIDE_FILE:-off}"
+echo "[gpt-oss] attention backend: ${PRIMUS_TURBO_ATTN_BACKEND} (Primus-Turbo at $(mi455x_turbo_has --where))"
+
+# With TURBO_DIR, that checkout comes first on PYTHONPATH (--env is applied after Primus builds it).
+CLI=(./primus-cli direct)
+if [[ -n "${TURBO_DIR}" ]]; then
+  CLI+=(
+    --env "PYTHONPATH=${TURBO_DIR}:${TURBO_DIR}/build/pydeps:${PWD}:${PWD}/third_party/Megatron-LM"
+    --env PYTHONDONTWRITEBYTECODE=1
+  )
+fi
 
 # shellcheck disable=SC2086
-./primus-cli direct -- train pretrain --config "${EXP}" \
+"${CLI[@]}" -- train pretrain --config "${EXP}" \
   --train_iters "${TRAIN_ITERS:-10}" --mock_data True \
   --micro_batch_size "${MBS}" --global_batch_size "${GBS}" \
   --cross_entropy_fusion_impl "${CE_IMPL}" \

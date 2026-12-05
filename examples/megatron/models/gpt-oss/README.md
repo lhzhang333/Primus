@@ -28,6 +28,8 @@ Inside an already running container, add `PRIMUS_LAUNCHER=direct`. The log is wr
 | `NUM_LAYERS` | `8` | 120B proxy only |
 | `CE_IMPL` | 20B: `te`; 120B: `native` | `--cross_entropy_fusion_impl` |
 | `EXTRA_ARGS` | | extra Megatron overrides, e.g. `--sink_sliding_window 128` |
+| `PRIMUS_TURBO_ATTN_BACKEND` | chosen by the script | `flydsl` or `triton` (see Attention) |
+| `TURBO_DIR` | | Primus-Turbo checkout built in place for `DOCKER_IMAGE`, used instead of the image's (see Attention) |
 | `PATCH_TRITON_EXPERT_SCHEDULING` | `1` | patch Triton's gfx1250 expert-scheduling default off |
 | `HIPBLASLT_TUNING_OVERRIDE_FILE` | `hipblaslt_tuning/gpt_oss-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt` | hipBLASLt GEMM tuning file (see GEMM tuning); empty for hipBLASLt's default kernel selection |
 
@@ -295,6 +297,74 @@ mkdir -p /opt/rocm/bin && ln -sf "$B/clients/hipblaslt-bench" /opt/rocm/bin/hipb
   The build stays in `output/` of the mounted repository, so a new container only needs the last
   line again.
 
+## Attention
+
+GPT-OSS attention has a learned sink, one logit per head that takes part in every softmax, and its
+even layers attend only the last 128 tokens (`sink_sliding_window: 128`, the 20B yaml). Primus-Turbo
+has two backends for it on gfx1250, named by `PRIMUS_TURBO_ATTN_BACKEND`:
+
+- `triton`: Triton kernels, which every Primus-Turbo has. The Baseline above was measured with them.
+  They implement the window as a mask.
+- `flydsl`: the gfx1250 FlyDSL kernels, in a Primus-Turbo whose kernels take the sink. They read only
+  the K / V blocks inside the window.
+
+The script picks `flydsl` when the Primus-Turbo in use (`TURBO_DIR`, else the image's) has those
+kernels and `triton` otherwise, and prints the choice (`[gpt-oss] attention backend: ...`). The same
+question from a shell in the container:
+
+```bash
+python3 -m primus.core.utils.turbo_capability attention.flydsl.mha.sink  # True or False
+```
+
+`PRIMUS_TURBO_ATTN_BACKEND` set by the caller overrides the choice. With `flydsl` and a Primus-Turbo
+that cannot run the kernels (no sink in them, or a FlyDSL release in the image that they do not
+accept), the first attention call raises a `ValueError` that starts with `gfx1250 flydsl attention`;
+run with `PRIMUS_TURBO_ATTN_BACKEND=triton` then.
+
+The Primus-Turbo of the default image predates the sink in the FlyDSL kernels, so there the script
+runs the Baseline's Triton attention. For the FlyDSL kernels, build a Primus-Turbo checkout that has
+them in place for the image once (the command is in the
+[Llama-3.1-8B example's README](../llama3.1-8b/README.md), under Another Primus-Turbo checkout) and
+pass it as `TURBO_DIR`; the script puts it first on `PYTHONPATH` (inside a container, mount the
+checkout too):
+
+```bash
+TURBO_DIR=/path/to/Primus-Turbo bash examples/megatron/models/gpt-oss/run_gpt_oss_mi455x.sh
+```
+
+**Measured on one GPU.** One MI455X, each model at one rank's share of its 4-GPU recipe:
+
+```bash
+# 120B proxy: MODEL=120B MBS=1 GBS=2 EXTRA_ARGS="--num_experts 32"
+GPUS_PER_NODE=1 HIP_VISIBLE_DEVICES=0 PRIMUS_EP=1 MODEL=20B MBS=8 GBS=16 EXTRA_ARGS="--num_experts 8" \
+    TURBO_DIR=/path/to/Primus-Turbo bash examples/megatron/models/gpt-oss/run_gpt_oss_mi455x.sh
+```
+
+Image `amdprimus/amdprimus:tas-20261201` with `PRIMUS_SKIP_PIP=1`, inside a container
+(`PRIMUS_LAUNCHER=direct`), the script's hipBLASLt tuning file, 10 iterations, Megatron's averages
+over iterations 3-10. The rows compare with each other, not with the Baseline (4 GPUs, another
+image):
+
+| model | attention | ms/iter | tokens/s/GPU | gain | lm loss @10 | peak memory |
+|---|---|---|---|---|---|---|
+| GPT-OSS 20B | Triton | 1539.3 | 42,576 | | 11.75447 | 276.3 GiB |
+| GPT-OSS 20B | FlyDSL | 1092.2 | 60,005 | +40.9% | 11.75451 | 270.0 GiB |
+| GPT-OSS 120B proxy | Triton | 527.0 | 15,543 | | 11.96564 / 11.96565 | 159.9 GiB |
+| GPT-OSS 120B proxy | FlyDSL | 494.0 | 16,584 | +6.7% | 11.96561 | 159.9 GiB |
+
+- Triton rows: `dev/mi455x_v8` as it was (Primus 5133b8269, Primus-Turbo cca4ca13). FlyDSL rows:
+  this script with a Primus-Turbo checkout whose gfx1250 kernels take the sink, as `TURBO_DIR`. 20B
+  is the mean of 3 Triton and 3 FlyDSL runs, interleaved (42,564 / 42,552 / 42,611 and 59,913 /
+  60,181 / 59,920 tokens/s/GPU); the 120B proxy is the mean of 2 runs per arm (15,560 / 15,526 and
+  16,448 / 16,721).
+- The same checkout with `PRIMUS_TURBO_ATTN_BACKEND=triton`: 42,557 tokens/s/GPU, lm loss 11.75447
+  (20B).
+- Per call at the 20B shape (8 x 4096 tokens, 64 q heads on 8 KV heads, head dim 64), forward +
+  backward alternating as in training: full causal layers 11.26 -> 3.02 ms, window-128 layers 12.55
+  -> 0.72 ms. In the torch profiler the attention kernels take 533.5 -> 87.9 ms of a 20B iteration.
+- The 120B proxy gains less at its yaml's settings (4096 tokens per micro batch, no window).
+- Not run on 4 GPUs.
+
 ## Known issues
 
 - **Triton expert scheduling.** Triton 3.8 enables `amdgpu-expert-scheduling-mode` for gfx1250,
@@ -333,4 +403,5 @@ The MI455X yamls keep these settings, so the runs stay comparable with the gfx12
 - The 120B yaml sets `sink_sliding_window: 0`, so every layer is full causal attention with sinks.
   GPT-OSS, and the 20B yaml, use a 128-token window on even layers. The Turbo Triton kernel
   implements the window as a mask: it still visits every causal K block in the forward and both
-  backward kernels, so the window changes numerics and saves no compute.
+  backward kernels, so the window changes numerics and saves no compute. The gfx1250 FlyDSL
+  kernels visit only the blocks inside the window (see Attention).

@@ -7,7 +7,9 @@
 # GPT-OSS 120B proxy BF16 pretraining on 1 node of 4x MI455X (gfx1250).
 #
 # Full GPT-OSS 120B layer shapes, 8 of the 36 layers, EP4, full recompute.
-# Turbo Triton attention with learned sinks, no sliding window; DeepEP is off.
+# Turbo attention (the launch script picks the backend: FlyDSL where Primus-Turbo has
+# its gfx1250 kernels with the sink, else Triton) with learned sinks, no sliding window;
+# DeepEP is off.
 # Launcher, baseline and known issues: examples/megatron/models/gpt-oss/.
 ###############################################################################
 
