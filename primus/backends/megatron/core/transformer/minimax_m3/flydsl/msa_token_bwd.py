@@ -1010,6 +1010,85 @@ BOUNDED_CHUNK_MAX = 384
 BOUNDED_CHUNK_COUNT = 8192
 # FP32 dK and dV partials of one chunk (block 128, D 128): the largest per-chunk workspace of the plan's kernels
 BOUNDED_CHUNK_WS_BYTES = 2 * 128 * 128 * 4
+# msa_fitted_plan_chunks: the bounded rule's size fitted to the workgroups the device runs at once
+# (fitted_chunk_size). A compute unit holds two of the dK/dV kernel's workgroups (8 waves and 110 KB
+# of LDS each); a plan is fitted to at most FIT_MAX_ROUNDS rounds of them, with chunks of
+# FIT_CHUNK_MIN entries or more; FIT_CHUNKS_PER_ENTRY chunks of a launch cost as much as one more
+# entry in the chunks of every round (their FP32 partials and the reduce over them).
+FIT_WGS_PER_CU = 2
+FIT_MAX_ROUNDS = 16
+FIT_CHUNK_MIN = 96
+FIT_CHUNKS_PER_ENTRY = 20
+_NUM_CUS: dict = {}
+
+
+def causal_entries(n_groups: int, S: int, block_size: int, topk: int) -> int:
+    """Entries of a causal block table of ``n_groups = B * Hkv`` groups in which every token selects
+    ``min(visible blocks, topk)`` blocks, as the indexer's does: what a :class:`BlockPlan` of it
+    holds, against the ``n_groups * S * topk`` its arrays are sized for."""
+    full, tail = divmod(S, block_size)
+    ramp = min(full, topk)
+    per_group = block_size * (ramp * (ramp + 1) // 2 + (full - ramp) * topk) + tail * min(full + 1, topk)
+    return n_groups * per_group
+
+
+def wg_slots(device) -> int:
+    """dK/dV workgroups ``device`` runs at once: ``FIT_WGS_PER_CU`` per compute unit (256 compute
+    units, an MI455X, for a device that is not a GPU)."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return FIT_WGS_PER_CU * 256
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _NUM_CUS:
+        _NUM_CUS[index] = torch.cuda.get_device_properties(index).multi_processor_count
+    return FIT_WGS_PER_CU * _NUM_CUS[index]
+
+
+def fitted_chunk_size(live: int, n_rows: int, max_tokens: int, slots: int) -> int:
+    """Entries per chunk that fit a plan of ``live`` entries in ``n_rows`` rows to ``slots``
+    workgroups running at once, or 0 when no size within the bounds does.
+
+    The dK/dV kernel runs one workgroup per chunk, ``slots`` at a time, and its chunks take about
+    the same time, so a launch runs in rounds: with ``c`` live chunks it takes ``ceil(c / slots)``
+    rounds of one chunk's length, and a last round with a few chunks in it costs a whole round.
+    (At S 4096, B 1, 4 KV heads, top-k 16 and 512 slots: 844 live chunks of 256 entries are 1.65
+    rounds; 957 chunks of 224 entries fit into two rounds of shorter chunks; 1028 chunks of 208
+    entries are 4 past two rounds, a third round for those.) For ``r`` rounds the size is the
+    smallest that keeps the live chunks within ``r * slots`` whatever the rows look like: every row
+    may end in a part chunk, so ``ceil(live / (r * slots - n_rows))``, made even (the kernel takes
+    two tokens a step). Of the sizes within ``[FIT_CHUNK_MIN, BOUNDED_CHUNK_MAX]`` for ``r`` up to
+    ``FIT_MAX_ROUNDS``, the one with the least ``r * size + chunks / FIT_CHUNKS_PER_ENTRY`` is taken
+    (``chunks``: the launch's, ``n_rows + ceil(max_tokens / size)``): the entries a workgroup slot
+    works through, plus the per-chunk cost that makes many short chunks lose. A plan with more live
+    entries than ``live`` (a table that is not causal) only fills its rounds less well."""
+    best = (0, 0)
+    for rounds in range(1, FIT_MAX_ROUNDS + 1):
+        room = rounds * slots - n_rows
+        if room <= 0:
+            continue
+        size = -(-live // room)
+        size += size & 1
+        if size > BOUNDED_CHUNK_MAX:
+            continue
+        if size < FIT_CHUNK_MIN:
+            break
+        cost = rounds * size * FIT_CHUNKS_PER_ENTRY + n_rows + -(-max_tokens // size)
+        if not best[1] or cost < best[0]:
+            best = (cost, size)
+    return best[1]
+
+
+def plan_fit(n_groups: int, S: int, block_size: int, topk: int, device):
+    """``(live entries, workgroup slots)`` for :func:`plan_chunk_size_of`'s ``fit`` of a causal
+    ``[B, Hkv, S, topk]`` block table's plan (``n_groups = B * Hkv``), or None where
+    ``msa_fitted_plan_chunks`` is off (``index_select.fitted_plan_chunks_enabled``)."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl.index_select import (
+        fitted_plan_chunks_enabled,
+    )
+
+    if not fitted_plan_chunks_enabled():
+        return None
+    return causal_entries(n_groups, S, block_size, topk), wg_slots(device)
 
 
 def plan_chunk_size(
@@ -1039,14 +1118,28 @@ def plan_chunk_size(
 
 
 def plan_chunk_size_of(
-    n_rows: int, max_tokens: int, target_chunks: int = 2048, min_chunk: int = 64, bounded: bool = False
+    n_rows: int,
+    max_tokens: int,
+    target_chunks: int = 2048,
+    min_chunk: int = 64,
+    bounded: bool = False,
+    fit=None,
 ) -> int:
     """The chunk size :func:`plan_chunks` uses for a table of ``n_rows`` rows: :func:`plan_chunk_size`,
     except that a bounded plan whose worst-case chunk count would take the dK / dV partials past
     the kernels' 32-bit buffer limit falls back to the reference rule. An integer function of the
-    shape, decided before any work; every builder of a :class:`BlockPlan` that can see such row
-    counts (``plan_chunks``, ``select_plan``'s wide plan) takes its size from here."""
+    shape (and, with ``fit``, of the device's compute units), decided before any work; every
+    builder of a :class:`BlockPlan` (``plan_chunks``, ``select_plan``'s plans) takes its size from
+    here.
+
+    ``fit`` (``msa_fitted_plan_chunks``, :func:`plan_fit`'s ``(live entries, workgroup slots)``): a
+    bounded plan takes :func:`fitted_chunk_size` where that has a size for it, never with more
+    than ``BOUNDED_CHUNK_COUNT`` chunks plus one per row."""
     size = plan_chunk_size(max_tokens, target_chunks, min_chunk, bounded)
+    if bounded and fit is not None:
+        fitted = fitted_chunk_size(fit[0], n_rows, max_tokens, fit[1])
+        if fitted:
+            size = max(fitted, -(-max_tokens // BOUNDED_CHUNK_COUNT))
     if bounded and (n_rows + -(-max_tokens // size)) * BOUNDED_CHUNK_WS_BYTES >= MAX_BUFFER_BYTES:
         # B * Hkv * n_blocks rows of 8192 and more: the reference rule
         size = plan_chunk_size(max_tokens, target_chunks, min_chunk)
@@ -1054,10 +1147,16 @@ def plan_chunk_size_of(
 
 
 def plan_chunks(
-    ptr: torch.Tensor, max_tokens: int, target_chunks: int = 2048, min_chunk: int = 64, bounded: bool = False
+    ptr: torch.Tensor,
+    max_tokens: int,
+    target_chunks: int = 2048,
+    min_chunk: int = 64,
+    bounded: bool = False,
+    fit=None,
 ):
     """Split every CSR row into equal-sized token chunks, about ``target_chunks`` in all
-    (``bounded``: the ``msa_bounded_plan_chunks`` size, see :func:`plan_chunk_size`).
+    (``bounded``: the ``msa_bounded_plan_chunks`` size, see :func:`plan_chunk_size`; ``fit``: the
+    ``msa_fitted_plan_chunks`` size, see :func:`plan_chunk_size_of`).
 
     Every row gets at least one chunk, so rows no token selected still write zero
     partials. Sync-free: the chunk size comes from ``max_tokens`` (the table's
@@ -1070,7 +1169,7 @@ def plan_chunks(
     """
     n_rows = ptr.numel() - 1
     assert n_rows < 2**_SEARCH_STEPS
-    size = plan_chunk_size_of(n_rows, max_tokens, target_chunks, min_chunk, bounded)
+    size = plan_chunk_size_of(n_rows, max_tokens, target_chunks, min_chunk, bounded, fit)
     per_row = torch.div(ptr[1:] - ptr[:-1] + (size - 1), size, rounding_mode="floor").clamp_min_(1)
     chunk_ptr = torch.cat([torch.zeros_like(ptr[:1]), torch.cumsum(per_row, 0, dtype=torch.int32)])
 
@@ -1107,11 +1206,14 @@ def build_block_plan(
     """:class:`BlockPlan` for a ``[B, Hkv, S, topk]`` block table (-1 padded).
 
     ``bounded_chunks`` (``msa_bounded_plan_chunks``): the chunk size of
-    :func:`plan_chunk_size` with ``bounded``. The entries and their order are the same; the FP32
-    partials of dK / dV and of the index dK are summed over other groups of them."""
-    n_blocks = -(-block_table.shape[2] // block_size)
+    :func:`plan_chunk_size` with ``bounded``, fitted to the device's workgroups where
+    ``msa_fitted_plan_chunks`` is on (:func:`plan_fit`). The entries and their order are the same;
+    the FP32 partials of dK / dV and of the index dK are summed over other groups of them."""
+    B, Hkv, S, topk = block_table.shape
+    n_blocks = -(-S // block_size)
     ptr, entries = build_inverted_table(block_table, n_blocks)
-    chunks, chunk_ptr, n_chunks = plan_chunks(ptr, entries.numel(), bounded=bounded_chunks)
+    fit = plan_fit(B * Hkv, S, block_size, topk, block_table.device) if bounded_chunks else None
+    chunks, chunk_ptr, n_chunks = plan_chunks(ptr, entries.numel(), bounded=bounded_chunks, fit=fit)
     return BlockPlan(ptr, entries, chunks, chunk_ptr, n_chunks, n_blocks)
 
 

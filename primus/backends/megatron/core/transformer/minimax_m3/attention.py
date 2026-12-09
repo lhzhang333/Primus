@@ -81,9 +81,9 @@ _MSA_FUSIONS = (
 # sum in another order and are checked at run time, stated tolerances and two identical runs on
 # seeded probe inputs of the call's shape, so every rank decides alike) and keeps that one on a
 # mismatch; only
-# msa_bounded_plan_chunks (an integer rule for the plan's chunk sizes) and msa_ds_chunk_store
-# (inside msa_dq_from_ds's comparison) rely on the unit tests alone. All are deterministic: no
-# atomics, fixed summation orders.
+# msa_bounded_plan_chunks and msa_fitted_plan_chunks (integer rules for the plan's chunk sizes) and
+# msa_ds_chunk_store (inside msa_dq_from_ds's comparison) rely on the unit tests alone. All are
+# deterministic: no atomics, fixed summation orders.
 #
 # Bit-identical to the path they replace:
 #   msa_lean_masks: the forward, dQ, dK/dV and indexer scoring kernels skip the per-key causal
@@ -121,6 +121,10 @@ _MSA_FUSIONS = (
 #     their backward in one Triton kernel each (indexer_loss_one_pass.py).
 #   msa_bounded_plan_chunks: BlockPlan chunks of 256-384 entries (msa_token_bwd.plan_chunk_size),
 #     so dK/dV and index dK partials are summed over other groups of entries.
+#   msa_fitted_plan_chunks: with msa_bounded_plan_chunks, the chunk size that makes a causal
+#     table's chunks fill whole rounds of the workgroups the device runs at once (two per compute
+#     unit for dK/dV): 224 entries instead of 256 at S 4096 on an MI455X, for any batch size
+#     (msa_token_bwd.fitted_chunk_size); other groups of entries again.
 _MSA_GFX1250_PATHS = (
     "msa_lean_masks",
     "msa_index_tile_major",
@@ -136,6 +140,7 @@ _MSA_GFX1250_PATHS = (
     "msa_index_dk_scatter",
     "msa_indexer_loss_one_pass",
     "msa_bounded_plan_chunks",
+    "msa_fitted_plan_chunks",
 )
 # Taken only with msa_bwd_store_ds (MSATransformerConfig, default true):
 #   msa_dq_from_ds: the dK/dV kernel writes its bf16 dS to a workspace and a slim kernel forms

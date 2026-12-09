@@ -5,7 +5,8 @@
 ###############################################################################
 
 """``msa_bounded_plan_chunks`` (sums in another order): the BlockPlan cut into chunks of a bounded
-size. The rule and its gating on CPU; on gfx1250 the plan's structure (both builders), dK / dV and
+size, and ``msa_fitted_plan_chunks``: that size fitted to the workgroups the device runs at once.
+The rules and their gating on CPU; on gfx1250 the plan's structure (both builders), dK / dV and
 the index dK on it against FP32 / FP64 references and the reference chunking with explicit
 tolerances, determinism, and the shapes that break kernels (S not a multiple of the block, -1
 padded rows, early queries, hot blocks, B > 1)."""
@@ -65,20 +66,78 @@ def test_chunk_size_rule():
     assert bwd.plan_chunk_size(2 * 4 * 131072 * 16, bounded=True) == 2 * 4 * 131072 * 16 // count
 
 
+def test_fitted_chunk_size_rule():
+    """``msa_fitted_plan_chunks``: the entries of a causal table, and the size that keeps its live
+    chunks within whole rounds of the device's workgroup slots whatever the rows look like."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl import (
+        msa_token_bwd as bwd,
+    )
+
+    for S, block, topk in ((4096, 128, 16), (900, 128, 16), (2000, 128, 4), (128, 128, 16), (4096, 64, 8)):
+        brute = sum(min(t // block + 1, topk) for t in range(S))
+        assert bwd.causal_entries(3, S, block, topk) == 3 * brute
+        assert bwd.causal_entries(3, S, block, topk) <= 3 * S * topk
+    slots = bwd.FIT_WGS_PER_CU * 256  # an MI455X
+    assert bwd.wg_slots("cpu") == slots
+    lo, hi = bwd.FIT_CHUNK_MIN, bwd.BOUNDED_CHUNK_MAX
+    fitted = 0
+    for S in (512, 1024, 2048, 4096, 4100, 8192, 16384, 32768):
+        for B in (1, 2, 4, 8):
+            for topk in (4, 8, 16, 32):
+                n_rows, cap = B * 4 * -(-S // BLOCK), B * 4 * S * topk
+                live = bwd.causal_entries(B * 4, S, BLOCK, topk)
+                size = bwd.fitted_chunk_size(live, n_rows, cap, slots)
+                bounded = bwd.plan_chunk_size_of(n_rows, cap, bounded=True)
+                assert bwd.plan_chunk_size_of(n_rows, cap, bounded=True, fit=None) == bounded
+                assert bwd.plan_chunk_size_of(n_rows, cap, fit=(live, slots)) == bwd.plan_chunk_size(cap)
+                got = bwd.plan_chunk_size_of(n_rows, cap, bounded=True, fit=(live, slots))
+                if not size:
+                    assert got == bounded  # nothing fits: the bounded rule
+                    continue
+                fitted += 1
+                assert lo <= size <= hi and size % 2 == 0
+                # every row may end in a part chunk: the live chunks still fill whole rounds, and a
+                # size two entries smaller would not (or is below the bound)
+                rounds = -(-(-(-live // size) + n_rows) // slots)
+                assert rounds <= bwd.FIT_MAX_ROUNDS
+                assert -(-live // size) + n_rows <= rounds * slots
+                assert size == lo or -(-live // (size - 2)) + n_rows > rounds * slots or size - 2 < lo
+                if (n_rows + -(-cap // size)) * bwd.BOUNDED_CHUNK_WS_BYTES < bwd.MAX_BUFFER_BYTES:
+                    assert got == max(size, -(-cap // bwd.BOUNDED_CHUNK_COUNT))
+    assert fitted > 40
+    # the MI455X recipe (S 4096, 4 KV heads, top-16 blocks of 128 keys): 224 entries, two rounds per batch
+    for B in (1, 2, 4, 8):
+        live, n_rows, cap = bwd.causal_entries(B * 4, 4096, BLOCK, 16), B * 4 * 32, B * 4 * 4096 * 16
+        assert bwd.fitted_chunk_size(live, n_rows, cap, slots) == 224
+        assert -(-live // 224) + n_rows == 2 * B * slots
+    # tiny tables, tables past FIT_MAX_ROUNDS and devices with fewer slots than rows: no fit
+    assert bwd.fitted_chunk_size(bwd.causal_entries(4, 512, BLOCK, 16), 16, 4 * 512 * 16, slots) == 0
+    big = bwd.causal_entries(32, 32768, BLOCK, 16)
+    assert bwd.fitted_chunk_size(big, 32 * 256, 32 * 32768 * 16, slots) == 0
+    assert bwd.fitted_chunk_size(200704, 128, 262144, 4) == 0
+
+
 def test_on_gfx1250_without_a_switch(monkeypatch):
     from primus.backends.megatron.core.models.minimax_m3.minimax_m3_transformer_config import (
         MSATransformerConfig,
     )
     from primus.backends.megatron.core.transformer.minimax_m3 import attention
     from primus.backends.megatron.core.transformer.minimax_m3.flydsl import index_select
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl import (
+        msa_token_bwd as bwd,
+    )
 
-    assert "msa_bounded_plan_chunks" not in MSATransformerConfig.__dataclass_fields__
-    assert "msa_bounded_plan_chunks" in attention._MSA_GFX1250_PATHS
+    for name in ("msa_bounded_plan_chunks", "msa_fitted_plan_chunks"):
+        assert name not in MSATransformerConfig.__dataclass_fields__
+        assert name in attention._MSA_GFX1250_PATHS
     monkeypatch.setattr(index_select, "_on_gfx1250", lambda: True)
-    assert index_select.bounded_plan_chunks_enabled()
+    assert index_select.bounded_plan_chunks_enabled() and index_select.fitted_plan_chunks_enabled()
+    assert bwd.plan_fit(4, 4096, BLOCK, 16, "cpu") == (200704, bwd.wg_slots("cpu"))
     # other GPUs keep the reference chunking
     monkeypatch.setattr(index_select, "_on_gfx1250", lambda: False)
     assert not index_select.bounded_plan_chunks_enabled()
+    assert not index_select.fitted_plan_chunks_enabled()
+    assert bwd.plan_fit(4, 4096, BLOCK, 16, "cpu") is None
 
 
 @pytest.mark.parametrize("bounded", [False, True])
@@ -146,6 +205,17 @@ PLAN_CASES = [
 ]
 
 
+def _plan_size(B, Hkv, S, topk, bounded, device):
+    """The chunk size the builders take for a ``[B, Hkv, S, topk]`` table on ``device``."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl import (
+        msa_token_bwd as bwd,
+    )
+
+    fit = bwd.plan_fit(B * Hkv, S, BLOCK, topk, device) if bounded else None
+    n_rows = B * Hkv * -(-S // BLOCK)
+    return bwd.plan_chunk_size_of(n_rows, B * Hkv * S * topk, bounded=bounded, fit=fit)
+
+
 def _check_chunks(plan, size):
     """Every row is covered exactly once by its chunks, in order, each at most ``size`` entries;
     rows without entries keep one empty chunk; chunks past the live ones are empty."""
@@ -190,10 +260,19 @@ def test_plan_same_entries_other_chunks(S, B, Hkv, topk, kind):
     assert torch.equal(new.entries[:live_entries], ref.entries[:live_entries])
     entries = B * Hkv * S * topk
     _check_chunks(ref, bwd.plan_chunk_size(entries))
-    _check_chunks(new, bwd.plan_chunk_size(entries, bounded=True))
+    size = _plan_size(B, Hkv, S, topk, True, table.device)
+    _check_chunks(new, size)
     assert new.n_chunks == again.n_chunks and torch.equal(new.chunk_ptr, again.chunk_ptr)
     live = int(new.chunk_ptr[-1])
     assert torch.equal(new.chunks[:live], again.chunks[:live])
+    # msa_fitted_plan_chunks: where the size is a fitted one, the live chunks fill whole rounds of
+    # the device's workgroup slots, for any table that holds no more entries than a causal one
+    fit = bwd.plan_fit(B * Hkv, S, BLOCK, topk, table.device)
+    n_rows = B * Hkv * new.n_blocks
+    if fit is not None and size == bwd.fitted_chunk_size(fit[0], n_rows, entries, fit[1]):
+        if live_entries <= fit[0]:
+            rounds = -(-(-(-fit[0] // size) + n_rows) // fit[1])
+            assert live <= rounds * fit[1]
 
 
 @needs_gfx1250
@@ -231,7 +310,7 @@ def test_fused_selection_plan_matches_build_block_plan(S, B, H):
         live_chunks = int(ref.chunk_ptr[-1])
         assert torch.equal(plan.chunks[:live_chunks], ref.chunks[:live_chunks])
         assert torch.equal(plan.chunks[live_chunks:, 1], plan.chunks[live_chunks:, 2])
-        _check_chunks(plan, bwd.plan_chunk_size(B * H * S * topk, bounded=bounded))
+        _check_chunks(plan, _plan_size(B, H, S, topk, bounded, bi.device))
 
 
 BWD_CASES = [

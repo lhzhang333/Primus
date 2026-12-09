@@ -59,6 +59,14 @@ def bounded_plan_chunks_enabled() -> bool:
     return _on_gfx1250()
 
 
+def fitted_plan_chunks_enabled() -> bool:
+    """``msa_fitted_plan_chunks`` with ``msa_bounded_plan_chunks``: the gfx1250 kernels (the bounded
+    rule's chunk size fitted to the workgroups the device runs at once, so the chunk partials are
+    summed over other groups of entries again). Decided before any work; the size is a function
+    of the table's shape and the device's compute units (``msa_token_bwd.fitted_chunk_size``)."""
+    return _on_gfx1250()
+
+
 def _wide_enabled() -> bool:
     """``msa_select_plan_wide``: the gfx1250 kernels (bit-identical)."""
     return _on_gfx1250()

@@ -87,6 +87,8 @@ def test_select_plan_wide_matches_eager(B, H, S, block, topk, local_blocks, init
     from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_bwd import (
         build_block_plan,
         plan_chunk_size,
+        plan_chunk_size_of,
+        plan_fit,
     )
     from primus.backends.megatron.core.transformer.minimax_m3.indexer import (
         _forced_blocks,
@@ -125,7 +127,9 @@ def test_select_plan_wide_matches_eager(B, H, S, block, topk, local_blocks, init
     ref = build_block_plan(ref_bi, block, bounded)
     assert plan.n_blocks == ref.n_blocks and plan.n_chunks == ref.n_chunks
     capacity = B * H * S * topk
-    if bounded and plan_chunk_size(capacity, bounded=True) != plan_chunk_size(capacity):
+    fit = plan_fit(B * H, S, block, topk, ref_bi.device)
+    size = plan_chunk_size_of(B * H * plan.n_blocks, capacity, bounded=True, fit=fit)
+    if bounded and size != plan_chunk_size(capacity):
         # the two chunk rules differ at this capacity: the plan must be the bounded one
         assert ref.n_chunks != build_block_plan(ref_bi, block).n_chunks
     assert torch.equal(plan.ptr, ref.ptr)

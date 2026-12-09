@@ -360,12 +360,14 @@ def _wide_plan(table: torch.Tensor, NB: int, block_size: int, bounded_chunks: bo
     launches: its two FlyDSL passes, with :func:`_scan_kernel` and :func:`_rows_kernel` for the
     eager ops between and after them. The chunk size is ``plan_chunks``' own
     (:func:`msa_token_bwd.plan_chunk_size_of`: the reference rule, or with ``bounded_chunks`` the
-    ``msa_bounded_plan_chunks`` rule and its 2 GiB fallback, which these row counts can reach)."""
+    ``msa_bounded_plan_chunks`` rule, its ``msa_fitted_plan_chunks`` fit and its 2 GiB fallback,
+    which these row counts can reach)."""
     from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_bwd import (
         _PLACE_CACHE,
         BlockPlan,
         build_inverted_pass,
         plan_chunk_size_of,
+        plan_fit,
     )
 
     B, H, S, K = table.shape
@@ -384,7 +386,8 @@ def _wide_plan(table: torch.Tensor, NB: int, block_size: int, bounded_chunks: bo
         fns = tuple(build_inverted_pass(K, nb_cap, place).compile(*args) for place in (False, True))
         _PLACE_CACHE[(K, nb_cap)] = fns
     fns[0](*args)  # runs <- counts
-    size = plan_chunk_size_of(n_rows, max_tokens, bounded=bool(bounded_chunks))  # as plan_chunks
+    fit = plan_fit(BG, S, block_size, K, dev) if bounded_chunks else None
+    size = plan_chunk_size_of(n_rows, max_tokens, bounded=bool(bounded_chunks), fit=fit)  # as plan_chunks
     n_chunks = n_rows + -(-max_tokens // size)
     tot = torch.empty(n_rows, dtype=torch.int32, device=dev)
     ptr = torch.empty(n_rows + 1, dtype=torch.int32, device=dev)
@@ -416,7 +419,8 @@ def select_post_and_plan(
     """
     from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_bwd import (
         BlockPlan,
-        plan_chunk_size,
+        plan_chunk_size_of,
+        plan_fit,
     )
 
     B, H, S, K = topk_idx.shape
@@ -467,7 +471,8 @@ def select_post_and_plan(
     plan = None
     if want_plan:
         max_tokens = BG * S * K
-        size = plan_chunk_size(max_tokens, bounded=bool(bounded_chunks))  # as plan_chunks
+        fit = plan_fit(BG, S, block_size, K, dev) if bounded_chunks else None
+        size = plan_chunk_size_of(n_rows, max_tokens, bounded=bool(bounded_chunks), fit=fit)  # as plan_chunks
         n_chunks = n_rows + -(-max_tokens // size)
         entries = torch.empty(max_tokens, dtype=torch.int32, device=dev)
         ptr = torch.empty(n_rows + 1, dtype=torch.int32, device=dev)

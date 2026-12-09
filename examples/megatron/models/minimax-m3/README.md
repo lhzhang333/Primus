@@ -198,9 +198,10 @@ bit for bit, on that call's tensors; `msa_dq_from_ds`, `msa_indexer_loss_one_pas
 `msa_index_dk_scatter`, which sum in another order, within stated tolerances and over two
 identical runs, on seeded probe inputs of the call's shape, so that every rank and a resumed run
 decide alike (running out of memory in one of these checks stops the run instead of turning the
-path off). `msa_bounded_plan_chunks` (an integer rule for the plan's chunk sizes) and
-`msa_ds_chunk_store` (a store inside `msa_dq_from_ds`'s comparison) rely on the unit tests. All
-are deterministic: no atomics, fixed summation orders. Only `msa_bwd_store_ds` has a switch.
+path off). `msa_bounded_plan_chunks` and `msa_fitted_plan_chunks` (integer rules for the plan's
+chunk sizes) and `msa_ds_chunk_store` (a store inside `msa_dq_from_ds`'s comparison) rely on the
+unit tests. All are deterministic: no atomics, fixed summation orders. Only `msa_bwd_store_ds` has
+a switch.
 
 Bit-identical to the path they replace: `msa_lean_masks` (the forward, dQ and dK/dV kernels and the
 indexer's scoring kernel skip the per-key causal compare and select on steps whose keys are all
@@ -246,8 +247,12 @@ chunk kernel, a one-hot masked WMMA product over all 128 keys of a block, become
 plan entry's `g * q` row is added in fp32 to its one winning key row, in plan order, one wave per
 chunk, and the same fixed-order reduce follows; only for an index dimension of 128 and a
 power-of-two top-k, the form that was compiled and run on the device, other shapes keep the WMMA
-kernel); and `msa_bounded_plan_chunks` (the backward's block plan in chunks of 256 to 384 entries:
-other groups of the same FP32 terms in dk, dv and d index k).
+kernel); `msa_bounded_plan_chunks` (the backward's block plan in chunks of 256 to 384 entries:
+other groups of the same FP32 terms in dk, dv and d index k); and `msa_fitted_plan_chunks` (with
+it, the chunk size at which a causal table's chunks fill whole rounds of the workgroups the device
+runs at once, two per compute unit for the dK/dV kernel: 224 entries instead of 256 at S 4096 on
+an MI455X, whatever the batch size, so the kernel's last round is no longer mostly empty; a shape
+that no size from 96 to 384 fits keeps the bounded rule's size).
 
 `msa_bwd_store_ds` (default true) stores the backward's `dS` instead of recomputing it
 (`msa_dq_from_ds`): the dK/dV kernel already forms `dS = P * (dO V^T - delta)` for every token and
