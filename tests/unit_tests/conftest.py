@@ -15,6 +15,11 @@ from pathlib import Path
 
 import pytest
 
+try:  # tests/__init__.py has already imported it wherever it is installed
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
 # Captured before anything imports primus, so the guard below can always restore
 # the real print even if something rebinds it during collection.
 _PRISTINE_PRINT = builtins.print
@@ -98,6 +103,34 @@ def _restore_builtin_print():
     yield
     if builtins.print is not _PRISTINE_PRINT:
         builtins.print = _PRISTINE_PRINT
+
+
+def _tf32_switches():
+    """torch's process-wide TF32 switches for matmul, or None when there are none to read."""
+    if torch is None:
+        return None
+    try:
+        return torch.backends.cuda.matmul.allow_tf32, torch.get_float32_matmul_precision()
+    except RuntimeError:  # torch >= 2.9, while its two APIs for one switch disagree
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _restore_tf32_switches():
+    """Undo a process-wide TF32 switch for matmul that a test leaves changed.
+
+    A trainer may set ``torch.backends.cuda.matmul.allow_tf32`` (the vision
+    trainer does) or ``torch.set_float32_matmul_precision`` and never put it
+    back. An xdist worker runs many test files in one process, so every later
+    FP32 matmul in that worker runs at TF32 precision, which on gfx942 keeps 10
+    mantissa bits. A test that compares against an FP32 reference then fails or
+    passes depending on which files the worker was handed before it.
+    """
+    before = _tf32_switches()
+    yield
+    if before is not None and _tf32_switches() != before:
+        torch.backends.cuda.matmul.allow_tf32 = before[0]
+        torch.set_float32_matmul_precision(before[1])
 
 
 @functools.lru_cache(maxsize=None)
