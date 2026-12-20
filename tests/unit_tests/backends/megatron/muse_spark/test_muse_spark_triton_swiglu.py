@@ -88,8 +88,9 @@ def test_bias_act_func_takes_the_kernels_only_with_the_switch_and_a_passed_check
     monkeypatch.setattr(sk, "swiglu", lambda t: calls.append("kernels") or compiled(swiglu_math)(t))
     act = moe._PostExpertNormMixin.bias_act_func
     want = compiled(swiglu_math)(x)
+    same = bitwise_check.same_bits  # the edge values give NaN outputs
     monkeypatch.setattr(sk, "matches_compiled", lambda t, reference: True)
-    assert torch.equal(act(_mlp(True), x, None, None), want) and calls == ["kernels"]
-    assert torch.equal(act(_mlp(False), x, None, None), want) and calls == ["kernels"]
+    assert same(act(_mlp(True), x, None, None), want) and calls == ["kernels"]
+    assert same(act(_mlp(False), x, None, None), want) and calls == ["kernels"]
     monkeypatch.setattr(sk, "matches_compiled", lambda t, reference: False)
-    assert torch.equal(act(_mlp(True), x, None, None), want) and calls == ["kernels"]
+    assert same(act(_mlp(True), x, None, None), want) and calls == ["kernels"]
