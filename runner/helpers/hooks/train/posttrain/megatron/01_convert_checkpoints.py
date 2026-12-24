@@ -105,6 +105,18 @@ def get_checkpoint_config(config_file: str) -> tuple[str | None, str | None]:
     return hf_path, checkpoint_path
 
 
+def uses_mock_data(config_file: str) -> bool:
+    """Whether the experiment trains on synthetic data (``mock_data: true``): such a run is a
+    benchmark from random weights, with nothing to convert."""
+    cfg = load_primus_config(Path(config_file), None)
+    for module_name in ["sft_trainer", "post_trainer"]:
+        module = get_module_config(cfg, module_name)
+        if module is not None:
+            value = _first_config_value(getattr(module, "params", None), "mock_data")
+            return str(value).strip().lower() in ("true", "1") if value is not None else False
+    return False
+
+
 def read_native_opts(config_file: str) -> dict:
     """Read native (bridge-free) conversion options from the config.
 
@@ -678,6 +690,10 @@ def main():
         config_file = str(PRIMUS_ROOT / config_file)
 
     log_info("Preparing Megatron SFT checkpoint...")
+
+    if uses_mock_data(config_file):
+        log_info("mock_data: true (a benchmark on synthetic data): no checkpoint to convert")
+        return
 
     # Extract hf_path and pretrained_checkpoint from config
     hf_path, pretrained_checkpoint = get_checkpoint_config(config_file)
