@@ -84,7 +84,11 @@ def test_a_batch_is_never_padded_above_seq_length():
 
 def test_the_data_loader_batches_variable_length_samples_in_its_workers():
     ds = _mock(pad=64)
-    loader = torch.utils.data.DataLoader(ds, batch_sampler=[[0, 1], [2, 3]], num_workers=1)
+    # a spawned worker: it gets the collate by importing the dataset's module, and it runs none of the at-fork
+    # hooks of what earlier tests of this process have loaded (one of them can block a forked worker forever)
+    loader = torch.utils.data.DataLoader(
+        ds, batch_sampler=[[0, 1], [2, 3]], num_workers=1, multiprocessing_context="spawn"
+    )
     batches = list(loader)
     assert [b["input_ids"].shape[0] for b in batches] == [2, 2]
     assert all(b["input_ids"].shape[1] % 64 == 0 for b in batches)
