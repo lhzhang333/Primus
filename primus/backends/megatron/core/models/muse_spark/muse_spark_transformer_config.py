@@ -115,6 +115,15 @@ class MuseSparkTransformerConfig(TransformerConfig):
     the gated residuals (not with ``muse_spark_compile_fuse_next_norm``). Needs Megatron DDP's ``main_grad``;
     parameters without one take the usual path. Deterministic, but the weight-gradient sums run in another order
     than the paths they replace (last-bit differences). Parsed strictly (``bool_flag``)."""
+    muse_spark_triton_norms: bool = False
+    """With ``muse_spark_compile_norms`` and ``muse_spark_norm_wgrad_accum``: run the centered norms and the gated
+    residuals as Triton kernels instead of their compiled graphs (``transformer/muse_spark/norm_kernels.py``): one
+    kernel per pass that reads each activation once, the backward's sums over the rows as per-program partials
+    added into ``main_grad`` by a second kernel. The row count is a runtime argument, so a new sequence length
+    compiles nothing. The formulas and rounding points of the compiled regions; only the order of the FP32 sums
+    differs (outputs equal up to one rounding step in a few elements per million; deterministic). BF16
+    activations on GPU with a usable ``main_grad``; other calls keep the compiled graphs. Parsed strictly
+    (``bool_flag``)."""
     muse_spark_router_bf16x3_gemm: bool = False
     """Compute the FP32 router logits of the FP32 router weight on BF16 matrix cores: the weight and the FP32
     dlogits enter Triton MMAs as three BF16 pieces each (exact products; only the FP32 summation order differs
@@ -241,6 +250,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_compile_norms",
             "muse_spark_compile_fuse_next_norm",
             "muse_spark_norm_wgrad_accum",
+            "muse_spark_triton_norms",
             "muse_spark_router_bf16x3_gemm",
             "muse_spark_fused_qk_norm_rope",
             "muse_spark_triton_softcap",

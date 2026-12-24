@@ -161,6 +161,8 @@ class _ZeroInitRMSNorm(nn.RMSNorm):
         self.compile = config_flag(config, "muse_spark_compile_norms", False)
         # the weight gradient added into main_grad by the backward kernel (norm_wgrad_accum.py)
         self.wgrad_accum = config_flag(config, "muse_spark_norm_wgrad_accum", False)
+        # with compile + wgrad_accum: the centered norm as Triton kernels (norm_kernels.py)
+        self.triton_norms = config_flag(config, "muse_spark_triton_norms", False)
 
     def reset_parameters(self) -> None:
         # elementwise_affine=True: nn.RMSNorm sets self.weight before it calls this
@@ -192,7 +194,7 @@ class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
                 )
         if self.compile and x.is_cuda:
             if self.wgrad_accum:
-                out = centered_norm_accum(x, self.weight, self.eps)
+                out = centered_norm_accum(x, self.weight, self.eps, self.triton_norms)
                 if out is not None:
                     return out
             return compiled(centered_norm_math)(x, centered_gain(self.weight), self.eps)
@@ -295,6 +297,8 @@ class MuseSparkGatedResidual(nn.Module):
         self.compile = config_flag(config, "muse_spark_compile_norms", False)
         # the gate's and the post-norm weight's gradients added into main_grad (norm_wgrad_accum.py)
         self.wgrad_accum = config_flag(config, "muse_spark_norm_wgrad_accum", False)
+        # with compile + wgrad_accum: the gated residual as Triton kernels (norm_kernels.py)
+        self.triton_norms = config_flag(config, "muse_spark_triton_norms", False)
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
@@ -325,7 +329,13 @@ class MuseSparkGatedResidual(nn.Module):
                 return h
             if self.wgrad_accum:
                 out = gated_residual_accum(
-                    branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
+                    branch,
+                    residual,
+                    self.gate,
+                    post_weight,
+                    self.temperature,
+                    self.post_norm.eps,
+                    self.triton_norms,
                 )
                 if out is not None:
                     return out

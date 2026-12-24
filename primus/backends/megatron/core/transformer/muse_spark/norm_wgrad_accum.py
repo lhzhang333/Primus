@@ -18,7 +18,10 @@ that Megatron would add), in:
   the input-scaled post-MoE norm on the fused path;
 * the ``torch.compile`` regions (``muse_spark_compile_norms``) of the centered norms and of the
   gated residuals (``compiled_norms.py``): their backward is written out and compiled on its own,
-  so Inductor's weight-gradient reduction kernel performs the add.
+  so Inductor's weight-gradient reduction kernel performs the add;
+* with ``muse_spark_triton_norms``, the Triton kernels of those two regions (``norm_kernels.py``)
+  in place of the compiled graphs: one kernel per pass, whose backward programs keep partials of
+  the sums over the rows that a second kernel adds up.
 
 The parameter then gets an uninitialized gradient with ``grad_added_to_main_grad`` set, which
 Megatron's hook drops unread (it still fires, so the bucket bookkeeping and
@@ -32,7 +35,9 @@ without a usable ``main_grad`` (no Megatron DDP, FSDP2, CPU) takes the paths abo
 """
 
 import torch
+from torch.autograd.function import once_differentiable
 
+from primus.backends.megatron.core.transformer.muse_spark import norm_kernels
 from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
     centered_gain,
 )
@@ -131,19 +136,92 @@ class _GatedResidualAccum(torch.autograd.Function):
         return d_branch, d_residual, hand_over(gate), d_post, None, None
 
 
-def centered_norm_accum(x, weight, eps):
+class _CenteredNormKernels(torch.autograd.Function):
+    """The centered norm as Triton kernels (``norm_kernels.py``): one forward kernel; one backward kernel that
+    also reduces dw, and the add of its partials into the weight's ``main_grad``."""
+
+    @staticmethod
+    def forward(ctx, x, weight, eps):
+        rows = x.contiguous()
+        out, rstd = norm_kernels.centered_fwd(rows.view(-1, rows.shape[-1]), weight, eps)
+        ctx.save_for_backward(rows, weight, rstd)
+        return out.view(x.shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        x, weight, rstd = ctx.saved_tensors
+        h = x.shape[-1]
+        dx = norm_kernels.centered_bwd(
+            x.view(-1, h), weight, g.contiguous().view(-1, h), rstd, _target_now(weight)
+        )
+        return dx.view(x.shape), hand_over(weight), None
+
+
+class _GatedResidualKernels(torch.autograd.Function):
+    """The gated residual as Triton kernels (``norm_kernels.py``): the gate coefficients and one forward
+    kernel; one backward kernel that also reduces the sums for the gate and the post-norm weight, and the adds
+    of its partials into their ``main_grad``."""
+
+    @staticmethod
+    def forward(ctx, branch, residual, gate, post_weight, temperature, eps):
+        b, r = branch.contiguous(), residual.contiguous()
+        h = b.shape[-1]
+        out, rstd, coef = norm_kernels.gated_fwd(
+            b.view(-1, h), r.view(-1, h), gate, post_weight, temperature, eps
+        )
+        ctx.save_for_backward(b, r, gate, post_weight, rstd, coef)
+        ctx.temperature = temperature
+        return out.view(residual.shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g):
+        b, r, gate, post_weight, rstd, coef = ctx.saved_tensors
+        h = b.shape[-1]
+        d_branch, d_residual = norm_kernels.gated_bwd(
+            b.view(-1, h),
+            r.view(-1, h),
+            gate,
+            post_weight,
+            g.contiguous().view(-1, h),
+            rstd,
+            coef,
+            ctx.temperature,
+            _target_now(gate),
+            None if post_weight is None else _target_now(post_weight),
+        )
+        d_post = None if post_weight is None else hand_over(post_weight)
+        return d_branch.view(b.shape), d_residual.view(r.shape), hand_over(gate), d_post, None, None
+
+
+def centered_norm_accum(x, weight, eps, kernels=False):
     """``compiled(centered_norm_math)(x, centered_gain(weight), eps)``, its weight gradient added into
-    ``weight.main_grad``; None when that buffer is not usable (the caller runs its own path)."""
+    ``weight.main_grad``; None when that buffer is not usable (the caller runs its own path).
+    ``kernels`` (``muse_spark_triton_norms``): the Triton kernels instead of the compiled graphs, for the
+    inputs they cover."""
     if not (x.is_cuda and torch.is_grad_enabled() and accum_target(weight) is not None):
         return None
+    if kernels and norm_kernels.usable(x, weight):
+        return _CenteredNormKernels.apply(x, weight, eps)
     return _CenteredNormAccum.apply(x, weight, eps)
 
 
-def gated_residual_accum(branch, residual, gate, post_weight, temperature, eps):
+def gated_residual_accum(branch, residual, gate, post_weight, temperature, eps, kernels=False):
     """``compiled(gated_residual_math)(...)``, the gate's and the post-norm weight's gradients added
-    into their ``main_grad``; None when one of those buffers is not usable (the caller runs its own path)."""
+    into their ``main_grad``; None when one of those buffers is not usable (the caller runs its own path).
+    ``kernels`` (``muse_spark_triton_norms``): the Triton kernels instead of the compiled graphs, for the
+    inputs they cover."""
     if not (branch.is_cuda and torch.is_grad_enabled() and accum_target(gate) is not None):
         return None
     if post_weight is not None and accum_target(post_weight) is None:
         return None
+    if (
+        kernels
+        and residual.shape == branch.shape
+        and residual.dtype == branch.dtype
+        and residual.device == branch.device
+        and norm_kernels.usable(branch, gate, post_weight)
+    ):
+        return _GatedResidualKernels.apply(branch, residual, gate, post_weight, temperature, eps)
     return _GatedResidualAccum.apply(branch, residual, gate, post_weight, temperature, eps)

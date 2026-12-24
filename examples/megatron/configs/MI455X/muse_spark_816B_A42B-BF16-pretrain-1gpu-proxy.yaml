@@ -178,6 +178,10 @@ modules:
       # on bf16 matrix cores (the fp32 weight and dlogits as three bf16 pieces each). Together about -1% step time on
       # the BF16 and MXFP8 proxies; deterministic, last-bit loss differences against the plain paths.
       muse_spark_norm_wgrad_accum: true
+      # the centered norms and the gated residuals as Triton kernels instead of their compiled graphs: one kernel
+      # per pass that reads each activation once (the compiled regions' formulas; the FP32 sums run in another
+      # order, deterministic), and no compile per sequence length
+      muse_spark_triton_norms: true
       grad_accum_batch_small: true
       muse_spark_router_bf16x3_gemm: true
       # the word-embedding gradient added into main_grad for the rows the batch touches (bitwise the

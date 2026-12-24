@@ -135,6 +135,10 @@ modules:
       muse_spark_triton_softcap: true
       muse_spark_triton_swiglu: ${PRIMUS_TRITON_SWIGLU:true}
       muse_spark_norm_wgrad_accum: true
+      # the centered norms / gated residuals as Triton kernels: their row count is a runtime
+      # argument, so the variable-length batches compile nothing for them (the compiled graphs
+      # compile once per shape pattern)
+      muse_spark_triton_norms: ${PRIMUS_TRITON_NORMS:true}
       grad_accum_batch_small: true
       muse_spark_router_bf16x3_gemm: true
       # the word-embedding gradient added into main_grad for the rows the batch touches
