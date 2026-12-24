@@ -59,6 +59,7 @@ modules:
       muse_spark_vision_trainable: true
       # the recipe's fp32 tower; false: a bf16 tower (about half the tower's time on gfx1250)
       muse_spark_vision_fp32: ${PRIMUS_VISION_FP32:true}
+      muse_spark_vision_batch_segments: ${PRIMUS_VISION_BATCH_SEGMENTS:true}
       hidden_dropout: 0.0
       attention_dropout: 0.0
 
