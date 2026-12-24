@@ -212,6 +212,12 @@ class MuseSparkTransformerConfig(TransformerConfig):
     92 % error in the tower's parameter gradients, so training it in bf16 trains it on rounding
     noise. About 1.9B parameters: weights 4 instead of 2 bytes each."""
 
+    muse_spark_vision_batch_segments: bool = True
+    """The vision attention runs the segments of one length (the equal 32x32 windows of an
+    image, equal frames) as one call instead of one call per segment: the same math per
+    segment, fewer and larger kernel launches. False: one call per segment (the eager
+    reference)."""
+
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
     linears, torch LayerNorm) or ``te`` (Transformer Engine's); the same parameter names."""
@@ -248,6 +254,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision",
             "muse_spark_vision_trainable",
             "muse_spark_vision_fp32",
+            "muse_spark_vision_batch_segments",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
             "embedding_norm",

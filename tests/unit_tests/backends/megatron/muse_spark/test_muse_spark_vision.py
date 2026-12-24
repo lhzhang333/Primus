@@ -811,6 +811,41 @@ def test_segment_attention_guards():
         segment_attention(q, q, q, [0, 5], 0.5, checked=True)
 
 
+def test_equal_segments_run_as_one_attention_call(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    torch.manual_seed(0)
+    # the window order of an image: full windows, the partial ones at its edges, the corner
+    lengths = [16, 16, 6, 16, 16, 6, 6, 3]
+    bounds = [sum(lengths[:i]) for i in range(len(lengths) + 1)]
+    q, k, v = (torch.randn(bounds[-1], 2, 2, 4, requires_grad=True) for _ in range(3))
+    calls, sdpa = [], torch.nn.functional.scaled_dot_product_attention
+    monkeypatch.setattr(
+        va.F,
+        "scaled_dot_product_attention",
+        lambda *a, **kw: calls.append(tuple(a[0].shape)) or sdpa(*a, **kw),
+    )
+    want = va.segment_attention(q, k, v, bounds, 0.5, batch_equal=False)
+    assert len(calls) == len(lengths)
+    calls.clear()
+    got = va.segment_attention(q, k, v, bounds, 0.5)
+    assert calls == [(8, 2, 16, 4), (6, 2, 6, 4), (2, 2, 3, 4)]  # [b * count, heads, length, head_dim]
+    torch.testing.assert_close(got, want)
+    grads = [torch.autograd.grad(out.square().sum(), (q, k, v)) for out in (got, want)]
+    for a, b in zip(*grads):
+        torch.testing.assert_close(a, b)
+    # segments already in runs of one length need no gather; all-different lengths keep the loop
+    assert va._segment_plan((0, 4, 8, 11), q.device)[:2] == (None, None)
+    assert va._segment_plan((0, 4, 9), q.device) is None
+    torch.testing.assert_close(
+        va.segment_attention(q[:8], k[:8], v[:8], [0, 4, 8], 0.5),
+        va.segment_attention(q[:8], k[:8], v[:8], [0, 4, 8], 0.5, batch_equal=False),
+    )
+
+
 def _text_config(**kw):
     """The text-config attributes vision_config_from_text_config reads."""
     base = dict(
