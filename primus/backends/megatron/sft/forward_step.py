@@ -22,11 +22,12 @@ _PRE_FORWARD_CANARY_DONE = False
 
 def _image_inputs(batch) -> dict:
     """``{"pixel_values", "image_grid_thw"}`` of an image-QA batch (``sft/image_qa_dataset.py``),
-    or ``{}`` for a text batch. Each sample carries at most one image as fixed-shape tensors so
-    the default collate stacks them: ``pixel_values`` ``[b, max_patches, dim]`` (zero-padded),
-    ``image_patches`` ``[b]`` (its real patch count, 0 for no image) and ``image_grid_thw``
-    ``[b, 3]``. The padding is dropped and the images are concatenated in batch order, which
-    is the order the model fills the image placeholders (batch-major, as HF)."""
+    or ``{}`` for a text batch. Each sample carries at most one image: ``image_patches`` ``[b]``
+    (its patch count, 0 for no image) and ``image_grid_thw`` ``[b, 3]``. In the fixed layout the
+    default collate stacks ``pixel_values`` ``[b, max_patches, dim]`` (zero-padded): the padding
+    is dropped and the images are concatenated in batch order, which is the order the model
+    fills the image placeholders (batch-major, as HF). In the variable-length layout
+    (``collate_image_qa``) ``pixel_values`` are already that concatenation, ``[patches, dim]``."""
     pv = batch.get("pixel_values")
     if pv is None:
         return {}
@@ -35,7 +36,14 @@ def _image_inputs(batch) -> dict:
     keep = [i for i, n in enumerate(counts) if n]
     if not keep:
         return {"pixel_values": None, "image_grid_thw": None}
-    pixel_values = torch.cat([pv[i, : int(counts[i])] for i in keep], dim=0)
+    if pv.dim() == 2:
+        if pv.shape[0] != int(sum(counts)):
+            raise ValueError(
+                f"image_qa: pixel_values has {pv.shape[0]} rows, image_patches sum to {int(sum(counts))}"
+            )
+        pixel_values = pv
+    else:
+        pixel_values = torch.cat([pv[i, : int(counts[i])] for i in keep], dim=0)
     return {
         "pixel_values": _move_to_runtime_device(pixel_values),
         "image_grid_thw": grid[keep].long().cpu(),
