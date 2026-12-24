@@ -17,6 +17,9 @@ from typing import Any, Callable, Iterator, Tuple
 
 import torch
 
+from primus.backends.megatron.sft.supervised_head import supervised_rows_kwargs
+from primus.backends.megatron.training import token_count
+
 _PRE_FORWARD_CANARY_DONE = False
 
 
@@ -390,6 +393,11 @@ def create_sft_forward_step() -> Callable:
             loss_mask = loss_mask.unsqueeze(0)
 
         batch_size, seq_len = tokens.size()
+        lengths = batch.get("length")
+        if lengths is not None and getattr(model, "training", True):
+            # a data path that gives the samples' own lengths (image_qa): the log's unpadded throughput
+            consumed = getattr(args, "consumed_train_samples", 0) or 0
+            token_count.add(tokens.numel(), int(lengths.sum()), consumed)
         images = _image_inputs(batch)
         if images.get("pixel_values") is not None and (
             getattr(args, "use_legacy_models", False) or return_schedule_plan
@@ -539,6 +547,11 @@ def create_sft_forward_step() -> Callable:
         }
         if packed_seq_params is not None:
             model_kwargs["packed_seq_params"] = packed_seq_params
+        if cp_group is None:
+            # sft_supervised_rows_head: the LM head and the loss on the supervised positions only;
+            # the row index comes from the host copy of the mask (no device sync)
+            host_mask = batch["loss_mask"].reshape(batch_size, seq_len)
+            model_kwargs.update(supervised_rows_kwargs(args, host_mask, _move_to_runtime_device))
 
         output_tensor = model(tokens, position_ids, attention_mask, **model_kwargs)
 

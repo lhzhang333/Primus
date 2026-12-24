@@ -63,6 +63,7 @@ def test_a_variable_length_batch_is_the_fixed_one_cut_to_its_longest_sample():
     assert torch.equal(got["pixel_values"], rows)
     assert torch.equal(got["image_grid_thw"], want["image_grid_thw"])
     assert torch.equal(got["index"], want["index"])
+    assert got["length"].tolist() == want["length"].tolist() == [fixed.row_lengths()[i] for i in idx]
     # the forward step reads both layouts the same
     a, b = _image_inputs(want), _image_inputs(got)
     assert torch.equal(a["pixel_values"], b["pixel_values"])

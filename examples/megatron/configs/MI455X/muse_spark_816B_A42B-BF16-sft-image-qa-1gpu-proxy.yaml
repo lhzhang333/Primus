@@ -19,7 +19,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # Batches: sft_image_qa_pad_multiple 64 pads a micro-batch to its longest sample rounded up to a
 # multiple of 64 (the FlyDSL attention's block) instead of to seq_length, and sends the patches
 # without padding. PRIMUS_SFT_PAD_MULTIPLE=0 gives the fixed layout (every sample padded to 2048
-# tokens). The logged tokens/s counts seq_length per sample in both layouts; compare step times.
+# tokens). The log's tokens/s/GPU counts seq_length per sample in both layouts; the field after
+# it, unpadded tokens/s/GPU, counts the samples' own tokens: compare that one, or the step times.
+# PRIMUS_SFT_ROWS_HEAD=true runs the LM head and the loss on the answer tokens only.
 #
 # Run (one GPU):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
@@ -68,6 +70,7 @@ modules:
       sft_max_image_patches: 8192
       sft_image_qa_pad_multiple: ${PRIMUS_SFT_PAD_MULTIPLE:64}
       sft_image_qa_length_bucket: ${PRIMUS_SFT_LENGTH_BUCKET:0}
+      sft_supervised_rows_head: ${PRIMUS_SFT_ROWS_HEAD:false}
       dataloader_type: single
       seq_length: ${PRIMUS_SEQ_LENGTH:2048}
       max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
