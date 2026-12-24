@@ -62,6 +62,34 @@ The 1-GPU proxies (BF16, MXFP8, FP8) run without host waits at the layer and ste
 (`moe_skip_idle_dtoh_sync`, `light_log_sync`, `light_log_sync_events`; see the BF16 config's header): each step's log
 line is written one step later, with the same values.
 
+## 1-GPU image-QA SFT proxy
+
+`examples/megatron/configs/MI455X/muse_spark_816B_A42B-BF16-sft-image-qa-1gpu-proxy.yaml` is the fine-tune of
+`examples/mlperf/muse_spark_open` (image questions, trainable fp32 vision tower and projector, each question's mean
+answer-token loss) on one GPU: the text model of the 1-GPU BF16 proxy (the first 4 layers, 64 experts, EP 1) with its
+MI455X switches, the whole vision tower (50 layers) and synthetic rows (`mock_data: true`: random weights, random
+pixels, image sizes with the mix of a photo dataset), so it needs neither the dataset nor a checkpoint. It measures
+throughput only. Inside the container:
+
+```bash
+GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
+  --config examples/megatron/configs/MI455X/muse_spark_816B_A42B-BF16-sft-image-qa-1gpu-proxy.yaml
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PRIMUS_SFT_PAD_MULTIPLE` | `64` | pad a micro-batch to its longest sample, rounded up to this multiple; `0`: every sample padded to `seq_length` |
+| `PRIMUS_SFT_LENGTH_BUCKET` | `0` | sort windows of this many global batches by length before batching (for `MBS` > 1) |
+| `PRIMUS_SFT_ROWS_HEAD` | `true` | the LM head and the loss on the answer tokens only; `false`: the head on every position |
+| `PRIMUS_VISION_FP32` | `true` | the recipe's fp32 vision tower; `false`: a bf16 tower |
+| `PRIMUS_TRITON_NORMS` | `true` | the centered norms and gated residuals as Triton kernels (nothing to compile per sequence length); `false`: their compiled graphs |
+| `PRIMUS_NUM_EXPERTS` | `64` | experts per layer; `32` leaves the memory that `MBS=2` needs |
+| `MBS`, `GBS` | `1`, `2` | micro / global batch size |
+| `TRAIN_ITERS` | `20` | iterations |
+
+The log's `tokens/s/GPU` counts `seq_length` per sample; read `unpadded tokens/s/GPU` (the samples' own tokens) or
+the step time. See `docs/04-technical-guides/native-sft-lora.md` (image question answering) for the batch layouts.
+
 ## Notes (2026-11-26)
 
 - `deepep` (64 CUs) was the fastest of the three paths at MBS 1 and MBS 2, and is the yaml's default.
