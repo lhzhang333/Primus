@@ -36,6 +36,7 @@ Two batch layouts:
   padded to ``max_seq_length`` tokens and its image is returned at a fixed shape:
   ``pixel_values`` zero-padded to ``max_image_patches`` rows, with ``image_patches`` (the real
   row count) and ``image_grid_thw`` ``[3]``; ``sft/forward_step.py`` drops the padding.
+  ``length`` is the sample's own token count (the log's unpadded throughput).
 * variable length (``pad_to_multiple`` > 0, ``sft_image_qa_pad_multiple``): a sample keeps its own
   length (an :class:`ImageQASample`) and :func:`collate_image_qa` pads a micro-batch to its
   longest sample, rounded up to a multiple of ``pad_to_multiple`` (attention kernels with a
@@ -92,9 +93,9 @@ FORMAT = "image_qa"
 
 class ImageQASample(dict):
     """One sample of the variable-length layout: ``input_ids`` / ``labels`` / ``loss_mask`` ``[n]``
-    (its own length), ``pixel_values`` ``[patches, dim]``, ``image_patches``, ``image_grid_thw``
-    ``[3]``, ``index``, and what the collate needs (``pad_id``, ``pad_to_multiple``,
-    ``max_seq_length``). Its own type, so that PyTorch's default collate (the one Megatron's data
+    (its own length), ``pixel_values`` ``[patches, dim]``, ``length``, ``image_patches``,
+    ``image_grid_thw`` ``[3]``, ``index``, and what the collate needs (``pad_id``,
+    ``pad_to_multiple``, ``max_seq_length``). Its own type, so that PyTorch's default collate (the one Megatron's data
     loader uses) batches it with :func:`collate_image_qa`."""
 
 
@@ -118,7 +119,7 @@ def collate_image_qa(samples, *, collate_fn_map=None):
             row[: s[key].shape[0]] = s[key]
         out[key] = rows
     out["pixel_values"] = torch.cat([s["pixel_values"] for s in samples], dim=0)
-    for key in ("image_patches", "image_grid_thw", "index"):
+    for key in ("length", "image_patches", "image_grid_thw", "index"):
         out[key] = torch.stack([s[key] for s in samples])
     return out
 
@@ -270,6 +271,7 @@ class ImageQARows(Dataset):
         loss_mask = torch.zeros_like(supervised)
         loss_mask[:-1] = supervised[1:]  # label space, as the text SFT path
         common = {
+            "length": torch.tensor(len(ids), dtype=torch.long),  # the sample's own tokens
             "image_patches": torch.tensor(pv.shape[0], dtype=torch.long),
             "image_grid_thw": grid,
             "index": torch.tensor(r, dtype=torch.long),
