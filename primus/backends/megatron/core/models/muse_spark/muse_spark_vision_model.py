@@ -74,6 +74,10 @@ from primus.backends.megatron.core.transformer.muse_spark.vision_attention impor
     MuseSparkVisionCoreAttention,
     MuseSparkVisionPackedSeqParams,
 )
+from primus.backends.megatron.core.transformer.muse_spark.vision_linear import (
+    MuseSparkVisionColumnParallelLinear,
+    MuseSparkVisionRowParallelLinear,
+)
 
 __all__ = [
     "MuseSparkVisionTransformerLayer",
@@ -108,11 +112,15 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
     segment core attention, a GELU MLP with biases, plain bias-dropout-add residuals.
 
     The ``local`` backend uses Megatron's ``WrappedTorchNorm`` (torch LayerNorm, any device),
-    not the provider's choice (apex ``FusedLayerNorm`` when apex is installed: CUDA only)."""
+    not the provider's choice (apex ``FusedLayerNorm`` when apex is installed: CUDA only), and
+    with ``vision_bf16x3_gemm`` the linears of ``vision_linear`` (Megatron's, with an fp32
+    GEMM on bf16 matrix cores where that applies)."""
     provider = _spec_provider(config.vision_linear_backend)
-    norm = (
-        WrappedTorchNorm if config.vision_linear_backend == "local" else provider.layer_norm(rms_norm=False)
-    )
+    local = config.vision_linear_backend == "local"
+    norm = WrappedTorchNorm if local else provider.layer_norm(rms_norm=False)
+    column, row = provider.column_parallel_linear(), provider.row_parallel_linear()
+    if local and config.vision_bf16x3_gemm:
+        column, row = MuseSparkVisionColumnParallelLinear, MuseSparkVisionRowParallelLinear
     return ModuleSpec(
         module=MuseSparkVisionTransformerLayer,
         submodules=TransformerLayerSubmodules(
@@ -121,9 +129,9 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
                 module=SelfAttention,
                 params={"attn_mask_type": AttnMaskType.no_mask},
                 submodules=SelfAttentionSubmodules(
-                    linear_qkv=provider.column_parallel_linear(),
+                    linear_qkv=column,
                     core_attention=MuseSparkVisionCoreAttention,
-                    linear_proj=provider.row_parallel_linear(),
+                    linear_proj=row,
                 ),
             ),
             self_attn_bda=get_bias_dropout_add,
@@ -131,8 +139,8 @@ def get_muse_spark_vision_layer_spec(config: MuseSparkVisionTransformerConfig) -
             mlp=ModuleSpec(
                 module=MLP,
                 submodules=MLPSubmodules(
-                    linear_fc1=provider.column_parallel_linear(),
-                    linear_fc2=provider.row_parallel_linear(),
+                    linear_fc1=column,
+                    linear_fc2=row,
                 ),
             ),
             mlp_bda=get_bias_dropout_add,

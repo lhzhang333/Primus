@@ -246,6 +246,8 @@ _FLASH_PAD_KEY = -30000.0
 
 # The kernels' entry points once resolved: (forward, backward), or why they cannot run (a str).
 _FLASH_BACKEND = None
+# Where the kernels' operands live: tensors on any other device type run without them.
+_FLASH_DEVICE = "cuda"
 
 
 def _resolve_flash_backend():
@@ -257,7 +259,9 @@ def _resolve_flash_backend():
 
         if not torch.cuda.is_available() or not is_gfx1250():
             return "no gfx1250 GPU"
-        probe = torch.empty(1, _FLASH_SEQ_MULTIPLE, 1, _FLASH_HEAD_DIMS[0], dtype=torch.bfloat16, device="meta")
+        probe = torch.empty(
+            1, _FLASH_SEQ_MULTIPLE, 1, _FLASH_HEAD_DIMS[0], dtype=torch.bfloat16, device="meta"
+        )
         reason = impl.flydsl_gfx1250_unsupported_reason(probe, probe, probe, False)
         if reason is not None:
             return str(reason)
@@ -450,12 +454,15 @@ class _SegmentFlashAttention(torch.autograd.Function):
 
 def _flash_segment_attention(query, key, value, bounds, scale):
     """:func:`segment_attention` on the flash-attention kernels, or None when they do not apply
-    (more than one sequence in the batch, a dtype other than fp32 / bf16, a head dim without a
-    kernel, kernels that cannot run here, a segment too long for one call)."""
+    (more than one sequence in the batch, a dtype other than fp32 / bf16, tensors that are not
+    on the GPU, a head dim without a kernel, kernels that cannot run here, a segment too long
+    for one call)."""
     s, b, nh, hd = query.shape
     if b != 1 or query.dtype not in (torch.float32, torch.bfloat16):
         return None
     if key.dtype != query.dtype or value.dtype != query.dtype:
+        return None
+    if query.device.type != _FLASH_DEVICE or key.device != query.device or value.device != query.device:
         return None
     kernel_dim = _flash_head_dim(hd)
     if kernel_dim is None or flash_unavailable_reason() is not None:

@@ -890,12 +890,15 @@ def flash(monkeypatch):
 
     calls = []
     monkeypatch.setattr(va, "_FLASH_BACKEND", _fake_flash_kernels(calls))
+    monkeypatch.setattr(va, "_FLASH_DEVICE", "cpu")  # the fakes run on the CPU
     va._flash_plan.cache_clear()
     yield va, calls
     va._flash_plan.cache_clear()
 
 
-def _flash_against_sdpa(va, lengths, scale=0.5, heads=2, head_dim=4, dtype=torch.float32, rtol=2e-5, atol=2e-6):
+def _flash_against_sdpa(
+    va, lengths, scale=0.5, heads=2, head_dim=4, dtype=torch.float32, rtol=2e-5, atol=2e-6
+):
     """segment_attention with and without ``flash`` on the same inputs: outputs and gradients."""
     bounds = [sum(lengths[:i]) for i in range(len(lengths) + 1)]
     q, k, v = (_bf16_values(bounds[-1], 1, heads, head_dim).to(dtype).requires_grad_() for _ in range(3))
@@ -991,6 +994,15 @@ def test_flash_attention_falls_back_where_the_kernels_do_not_apply(flash, monkey
     va.segment_attention(half, half, half, [0, 64], 0.5, flash=True)
     assert calls == []
     assert va._flash_head_dim(96) == 128 and va._flash_head_dim(64) == 128 and va._flash_head_dim(16) == 64
+    # the kernels read GPU memory: tensors anywhere else run without them
+    monkeypatch.setattr(va, "_FLASH_DEVICE", "cuda")
+    cpu = _bf16_values(64, 1, 2, 4)
+    torch.testing.assert_close(
+        va.segment_attention(cpu, cpu, cpu, [0, 64], 0.5, flash=True),
+        va.segment_attention(cpu, cpu, cpu, [0, 64], 0.5),
+    )
+    assert calls == []
+    monkeypatch.setattr(va, "_FLASH_DEVICE", "cpu")
     # kernels that cannot run here: the reason is kept, the attention runs without them
     monkeypatch.setattr(va, "_FLASH_BACKEND", "no gfx1250 GPU")
     assert va.flash_unavailable_reason() == "no gfx1250 GPU"
@@ -1003,6 +1015,276 @@ def test_flash_attention_falls_back_where_the_kernels_do_not_apply(flash, monkey
     monkeypatch.setattr(va, "_FLASH_BACKEND", None)
     if not torch.cuda.is_available():
         assert isinstance(va.flash_unavailable_reason(), str)
+
+
+# ---------------------------------------------------------------- the linears' bf16x3 GEMM
+def _fake_bf16x3_kernels(gemms, splits):
+    """Stand-ins for the kernels of vision_linear on the CPU, with their contract: the hipBLASLt
+    GEMM (contiguous 2-D bf16 operands, NT / NN / TN, an fp32 output that ``beta`` scales before
+    the product is added) in float64, and the bf16 hi + lo split of a contiguous fp32 tensor."""
+
+    def gemm(a, b, out_dtype, trans_a, trans_b, trans_c, beta, out):
+        assert a.dtype == b.dtype == torch.bfloat16 and a.dim() == b.dim() == 2
+        assert a.is_contiguous() and b.is_contiguous() and not trans_c and out_dtype == torch.float32
+        assert (trans_a, trans_b) in ((False, True), (False, False), (True, False))
+        gemms.append((trans_a, trans_b, beta))
+        prod = (a.double().t() if trans_a else a.double()) @ (b.double().t() if trans_b else b.double())
+        if out is None:
+            assert beta == 0.0
+            return prod.float()
+        assert out.dtype == torch.float32 and out.is_contiguous() and out.shape == prod.shape
+        return out.copy_((beta * out.double() + prod).float())
+
+    def split(t):
+        assert t.dtype == torch.float32 and t.is_contiguous()
+        splits.append(tuple(t.shape))
+        hi = t.to(torch.bfloat16)
+        return hi, (t - hi.float()).to(torch.bfloat16)
+
+    return gemm, split
+
+
+@pytest.fixture
+def bf16x3(monkeypatch):
+    """vision_linear with the fake kernels as its backend; yields (module, gemms, splits)."""
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import vision_linear as vl
+
+    gemms, splits = [], []
+    monkeypatch.setattr(vl, "_BACKEND", _fake_bf16x3_kernels(gemms, splits))
+    monkeypatch.setattr(vl, "_DEVICE", "cpu")  # the fakes run on the CPU
+    yield vl, gemms, splits
+
+
+def _linear_reference(x, w, b, seed):
+    """F.linear in float64: the output and the gradients w.r.t. x, w and b for the output gradient ``seed``."""
+    xd, wd, bd = (t.detach().double().requires_grad_() for t in (x, w, b))
+    out = torch.nn.functional.linear(xd, wd, bd)
+    return (out.detach(),) + torch.autograd.grad(out, (xd, wd, bd), seed.double())
+
+
+def test_the_bf16x3_linear_is_the_fp32_linear_to_16_bits(bf16x3):
+    vl, gemms, splits = bf16x3
+    torch.manual_seed(0)
+    holder = SimpleNamespace()
+    x = torch.randn(6, 1, 12, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(10, 12))
+    b = torch.nn.Parameter(torch.randn(10))
+    seed = torch.randn(6, 1, 10)
+    out = vl.bf16x3_linear(holder, x, w, bias=b)
+    assert out.shape == (6, 1, 10) and out.dtype == torch.float32
+    got = (out.detach(),) + torch.autograd.grad(out, (x, w, b), seed)
+    for a, ref in zip(got, _linear_reference(x, w, b, seed)):
+        assert a.dtype == torch.float32 and a.shape == ref.shape
+        # two bf16 pieces hold 16 bits of each operand: far below a bf16 GEMM's 2e-3
+        assert ((a.double() - ref).norm() / ref.norm()).item() < 2e-5
+    # forward NT, dgrad NN, wgrad TN: three GEMMs each, the first into a new fp32 tensor
+    assert gemms == (
+        [(False, True, 0.0), (False, True, 1.0), (False, True, 1.0)]
+        + [(False, False, 0.0), (False, False, 1.0), (False, False, 1.0)]
+        + [(True, False, 0.0), (True, False, 1.0), (True, False, 1.0)]
+    )
+    assert splits == [(10, 12), (6, 12), (6, 10)]  # the weight, the activation, the output gradient
+    # operands that bf16 holds exactly have no low piece: the fp32 linear to fp32 rounding
+    xe, we = _bf16_values(5, 12).requires_grad_(), torch.nn.Parameter(_bf16_values(10, 12))
+    exact = vl.bf16x3_linear(SimpleNamespace(), xe, we)
+    torch.testing.assert_close(exact, torch.nn.functional.linear(xe, we), rtol=1e-6, atol=1e-6)
+    # a frozen weight and an input without a gradient: only what is asked for is computed
+    gemms.clear()
+    frozen = torch.nn.Parameter(torch.randn(10, 12), requires_grad=False)
+    (dx,) = torch.autograd.grad(vl.bf16x3_linear(SimpleNamespace(), x, frozen), x, seed)
+    assert dx.shape == x.shape and len(gemms) == 6
+    gemms.clear()
+    vl.bf16x3_linear(SimpleNamespace(), x.detach(), w).sum().backward()
+    assert len(gemms) == 6 and [g[:2] for g in gemms[3:]] == [(True, False)] * 3
+
+
+def test_the_bf16x3_weight_gradient_goes_into_main_grad(bf16x3, monkeypatch):
+    from primus.backends.megatron.core.transformer.muse_spark import norm_wgrad_accum
+
+    vl, gemms, _ = bf16x3
+    # accum_target wants the main_grad on the GPU; the rest of its conditions hold on the CPU
+    monkeypatch.setattr(
+        norm_wgrad_accum,
+        "accum_target",
+        lambda p: p.main_grad if p.requires_grad and hasattr(p, "grad_added_to_main_grad") else None,
+    )
+    torch.manual_seed(0)
+    x, seed = torch.randn(6, 12), torch.randn(6, 10)
+    w = torch.nn.Parameter(torch.randn(10, 12))
+    ref = seed.double().t() @ x.double()
+    # Megatron's DDP: an fp32 main_grad and the flag its backward hook reads
+    w.main_grad, w.grad_added_to_main_grad = torch.ones(10, 12), False
+    for n in (1, 2):
+        w.grad = None
+        vl.bf16x3_linear(SimpleNamespace(), x, w).backward(seed)
+        assert w.grad_added_to_main_grad is True and w.grad.shape == w.shape  # w.grad: unused filler
+        assert ((w.main_grad.double() - 1 - n * ref).norm() / ref.norm()).item() < 2e-5
+        w.grad_added_to_main_grad = False
+    assert [g[2] for g in gemms if g[:2] == (True, False)] == [1.0] * 6  # accumulated by the GEMMs
+    # a main_grad the GEMMs cannot write (bf16) is left to Megatron's hook
+    w.main_grad, w.grad = torch.zeros(10, 12, dtype=torch.bfloat16), None
+    vl.bf16x3_linear(SimpleNamespace(), x, w).backward(seed)
+    assert w.grad_added_to_main_grad is False and not w.main_grad.any()
+    assert ((w.grad.double() - ref).norm() / ref.norm()).item() < 2e-5
+
+
+def test_the_bf16x3_weight_pieces_follow_the_weight(bf16x3, monkeypatch):
+    vl, _, splits = bf16x3
+    torch.manual_seed(0)
+    holder = SimpleNamespace()
+    x = torch.randn(4, 12)
+    w = torch.nn.Parameter(torch.randn(10, 12))
+
+    def weight_splits():
+        n = splits.count((10, 12))
+        splits.clear()
+        return n
+
+    def check():
+        out = vl.bf16x3_linear(holder, x, w)
+        ref = torch.nn.functional.linear(x.double(), w.detach().double())
+        assert ((out.double() - ref).norm() / ref.norm()).item() < 2e-5
+
+    check()
+    check()
+    assert weight_splits() == 1  # kept between forwards
+    torch.optim.SGD([w], lr=0.1).zero_grad()
+    w.grad = torch.ones_like(w)
+    torch.optim.SGD([w], lr=0.1).step()  # an in-place update of the parameter
+    check()
+    assert weight_splits() == 1
+    # Megatron's optimizers: the step updates a shadow copy, then the weight is written through a view
+    shadow = torch.nn.Parameter(w.detach().clone())
+    shadow.grad = torch.ones_like(shadow)
+    torch.optim.SGD([shadow], lr=0.5).step()
+    version = w._version
+    w.data.copy_(shadow.data)
+    assert w._version == version  # nothing moved on the parameter itself
+    check()
+    assert weight_splits() == 1
+    with torch.no_grad():
+        w.mul_(2.0)  # an in-place change outside any optimizer
+    check()
+    assert weight_splits() == 1
+    w.data = w.data.clone() * 3.0  # a new storage
+    check()
+    assert weight_splits() == 1
+    check()
+    assert weight_splits() == 0
+    # a later forward with new weights leaves the pieces of a pending backward alone
+    xg = x.clone().requires_grad_()
+    out = vl.bf16x3_linear(holder, xg, w)
+    old = w.detach().clone()
+    torch.optim.SGD([shadow], lr=0.5).step()
+    w.data.copy_(shadow.data)
+    check()
+    assert weight_splits() == 1
+    (dx,) = torch.autograd.grad(out, xg, torch.ones_like(out))
+    ref = torch.ones(4, 10, dtype=torch.double) @ old.double()
+    assert ((dx.double() - ref).norm() / ref.norm()).item() < 2e-5
+    # the debugging check compares the kept pieces with fresh ones
+    monkeypatch.setattr(vl, "_VERIFY", True)
+    check()
+    w.data.mul_(1.5)  # unseen: no optimizer step, no version change, the same storage
+    with pytest.raises(RuntimeError, match="stale"):
+        vl.bf16x3_linear(holder, x, w)
+    # without torch's global optimizer hook the pieces are formed on every forward
+    monkeypatch.setattr(vl, "_VERIFY", False)
+    monkeypatch.setattr(vl, "_STEP_HOOK", [None])
+    splits.clear()
+    check()
+    check()
+    assert weight_splits() == 2
+
+
+def test_the_bf16x3_linear_declines_what_it_does_not_cover(bf16x3, monkeypatch):
+    vl, gemms, _ = bf16x3
+    holder = SimpleNamespace()
+    x, w = torch.randn(4, 12), torch.nn.Parameter(torch.randn(10, 12))
+    assert vl.bf16x3_linear(holder, x, w) is not None
+    gemms.clear()
+    assert vl.bf16x3_linear(holder, x.bfloat16(), w) is None  # a bf16 tower's activations
+    assert vl.bf16x3_linear(holder, x, torch.nn.Parameter(w.detach().bfloat16())) is None
+    assert vl.bf16x3_linear(holder, x, w, bias=torch.zeros(10, dtype=torch.float64)) is None
+    assert vl.bf16x3_linear(holder, x[:0], w) is None
+    assert vl.bf16x3_linear(holder, torch.randn(4, 11), w) is None  # Megatron's linear raises the shape error
+    # tensor-parallel work inside Megatron's linear stays there
+    for kw in (
+        dict(sequence_parallel=True),
+        dict(allreduce_dgrad=True),
+        dict(grad_output_buffer=[]),
+        dict(gtp_remat_size=2),
+    ):
+        assert vl.bf16x3_linear(holder, x, w, **kw) is None
+    assert (
+        vl.bf16x3_linear(holder, x, w, sequence_parallel=False, allreduce_dgrad=False, gtp_remat_size=1)
+        is not None
+    )
+    gemms.clear()
+    sharded = torch.nn.Parameter(torch.randn(10, 12))
+    sharded.device_mesh = object()  # an FSDP2-sharded weight
+    assert vl.bf16x3_linear(holder, x, sharded) is None
+    monkeypatch.setattr(vl, "_MAX_NUMEL", 4 * 12)  # a tensor the split kernel's 32-bit offsets cannot address
+    assert vl.bf16x3_linear(holder, x, w) is None
+    monkeypatch.setattr(vl, "_MAX_NUMEL", 2**31)
+    monkeypatch.setattr(vl, "_DEVICE", "cuda")  # the kernels read GPU memory
+    assert vl.bf16x3_linear(holder, x, w) is None
+    monkeypatch.setattr(vl, "_DEVICE", "cpu")
+    monkeypatch.setattr(vl, "_BACKEND", "not a gfx1250 GPU")
+    assert vl.bf16x3_unavailable_reason() == "not a gfx1250 GPU" and vl.bf16x3_linear(holder, x, w) is None
+    assert gemms == []
+    # resolved once; without a gfx1250 GPU that is a reason, never an error
+    monkeypatch.setattr(vl, "_BACKEND", None)
+    if not torch.cuda.is_available():
+        assert isinstance(vl.bf16x3_unavailable_reason(), str)
+
+
+def test_the_vision_layers_run_their_linears_as_bf16x3(_one_rank, bf16x3):
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config import (
+        vision_config_from_text_config,
+    )
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model import (
+        MuseSparkVisionModel,
+    )
+
+    vl, gemms, _ = bf16x3
+    torch.manual_seed(0)
+    plain = MuseSparkVisionModel(
+        vision_config_from_text_config(_text_config(muse_spark_vision_fields=SMALL_FIELDS))
+    )
+    tower = MuseSparkVisionModel(
+        vision_config_from_text_config(
+            _text_config(muse_spark_vision_fields=SMALL_FIELDS, muse_spark_vision_bf16x3_gemm=True)
+        )
+    )
+    # Megatron's linears with another GEMM: the same parameters under the same names
+    assert tower.load_state_dict(plain.state_dict()) is not None
+    layer = tower.decoder.layers[0]
+    assert isinstance(layer.self_attention.linear_qkv, vl.MuseSparkVisionColumnParallelLinear)
+    assert isinstance(layer.self_attention.linear_proj, vl.MuseSparkVisionRowParallelLinear)
+    assert isinstance(layer.mlp.linear_fc1, vl.MuseSparkVisionColumnParallelLinear)
+    assert isinstance(layer.mlp.linear_fc2, vl.MuseSparkVisionRowParallelLinear)
+    assert not isinstance(plain.decoder.layers[0].mlp.linear_fc1, vl.MuseSparkVisionColumnParallelLinear)
+    grid = torch.tensor([[1, 4, 6]])
+    pixels = torch.randn(24, plain.patch_embed.in_features)
+    probe = torch.randn(6, 256)  # a linear loss: the sum of squares after ln_post does not move
+    outs, grads = [], []
+    for model in (plain, tower):
+        model.train()
+        out = model(pixels, grid)
+        (out * probe).sum().backward()
+        outs.append(out.detach())
+        grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+    assert len(gemms) == 3 * (4 * 9)  # four linears a layer, three GEMMs each for forward, dgrad and wgrad
+    assert ((outs[1] - outs[0]).norm() / outs[0].norm()).item() < 1e-4
+    assert grads[0].keys() == grads[1].keys()
+    for name, ref in grads[0].items():
+        assert ((grads[1][name] - ref).norm() / ref.norm().clamp_min(1e-12)).item() < 1e-3, name
+    # a bf16 tower's linears are Megatron's GEMM: nothing to split
+    gemms.clear()
+    tower.bfloat16()(pixels.bfloat16(), grid)
+    assert gemms == []
 
 
 def _text_config(**kw):
@@ -1072,6 +1354,14 @@ def test_vision_config_from_text_config():
         _text_config(muse_spark_vision_fields=small, muse_spark_vision_turbo_attention=True)
     )
     assert on.vision_turbo_attention is True
+    # the linears' bf16x3 GEMM: off unless asked for
+    assert c.vision_bf16x3_gemm is False
+    assert (
+        vision_config_from_text_config(
+            _text_config(muse_spark_vision_fields=small, muse_spark_vision_bf16x3_gemm=True)
+        ).vision_bf16x3_gemm
+        is True
+    )
     with pytest.raises(ValueError, match="unknown Muse Spark vision config fields"):
         vision_config_from_text_config(_text_config(), dict(small, bogus=1))
 

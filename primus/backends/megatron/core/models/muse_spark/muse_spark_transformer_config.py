@@ -228,6 +228,15 @@ class MuseSparkTransformerConfig(TransformerConfig):
     output to bf16 there; its weights, residual stream and norms stay fp32. Where the kernels
     do not apply (another GPU, no Primus-Turbo, CPU) the attention runs as without the flag."""
 
+    muse_spark_vision_bf16x3_gemm: bool = False
+    """The fp32 vision tower's linear layers (``muse_spark_vision_fp32``) run on bf16 matrix
+    cores: each fp32 GEMM of a layer's QKV / output projections and MLP, forward and backward,
+    as three bf16 GEMMs with fp32 output and accumulation over the bf16 hi + lo pieces of its
+    two operands (16 significant bits of each; a few 1e-6 relative error per GEMM, against
+    about 1e-6 for an fp32 GEMM and 2e-3 for a bf16 one), and the weight gradient summed
+    straight into the weight's fp32 ``main_grad``. gfx1250 with Primus-Turbo and the ``local``
+    linear backend; anywhere else, and in a bf16 tower, the linears run as without the flag."""
+
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
     linears, torch LayerNorm) or ``te`` (Transformer Engine's); the same parameter names."""
@@ -266,6 +275,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision_fp32",
             "muse_spark_vision_batch_segments",
             "muse_spark_vision_turbo_attention",
+            "muse_spark_vision_bf16x3_gemm",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
             "embedding_norm",
