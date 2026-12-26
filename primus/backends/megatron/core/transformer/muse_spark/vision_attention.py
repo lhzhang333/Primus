@@ -20,11 +20,18 @@ on GPU, the math kernel on CPU). No mask inside a segment, no dropout. Segments 
 (the full 32x32 windows of an image, the equal partial windows at its edges, equal frames) run
 as one call with the segments as extra batch entries (``batch_equal``): the same math per
 segment, fewer and larger kernel launches.
+
+``flash`` (``muse_spark_vision_turbo_attention``) runs the same math on Primus-Turbo's gfx1250
+flash-attention kernels (FlyDSL, bf16 operands on the matrix cores with fp32 accumulation)
+instead: see :func:`_flash_plan` for how the segments become the kernels' batches. The kernels
+take and return bf16, so an fp32 tower's queries, keys, values and attention output are rounded
+to bf16 there (its weights, residual stream and norms stay fp32).
 """
 
+import logging
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -36,7 +43,10 @@ __all__ = [
     "MuseSparkVisionCoreAttention",
     "segment_attention",
     "segment_bounds",
+    "flash_unavailable_reason",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -108,7 +118,7 @@ def _segment_plan(bounds: tuple, device):
     return perm.to(device), inverse.to(device), tuple(groups)
 
 
-def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch_equal=True):
+def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch_equal=True, flash=False):
     """Bidirectional attention within each ``[cu[i], cu[i+1])`` segment.
 
     ``query`` / ``key`` / ``value``: ``[s, b, heads, head_dim]`` with as many key / value heads
@@ -116,7 +126,9 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch
     ``cu_seqlens``: a tensor or a list of ints, non-decreasing, from 0 to ``s``; with
     ``checked`` a list already checked by :func:`segment_bounds` (only its end is compared
     with ``s``). ``batch_equal``: segments of one length run as one attention call (see the
-    module docstring); False runs one call per segment, the eager reference."""
+    module docstring); False runs one call per segment, the eager reference. ``flash``: run on
+    Primus-Turbo's gfx1250 flash-attention kernels where they apply (:func:`_flash_plan`;
+    one sequence, fp32 or bf16, on a gfx1250 GPU), else as without it."""
     s, b, nh, hd = query.shape
     if key.shape[2] != nh or value.shape[2] != nh:
         raise ValueError(
@@ -142,6 +154,10 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False, batch
         bounds = segment_bounds(cu_seqlens, s)
     if s == 0:
         return query.new_zeros((0, b, nh * hd))
+    if flash:
+        out = _flash_segment_attention(query, key, value, bounds, scale)
+        if out is not None:
+            return out
     plan = _segment_plan(tuple(bounds), query.device) if batch_equal else None
     if plan is not None:
         return _batched_segment_attention(query, key, value, plan, scale)
@@ -208,6 +224,257 @@ def _sdpa_backends():
     return sdpa_kernel([SDPBackend.MATH])
 
 
+# ---------------------------------------------------------------------------
+# Primus-Turbo's gfx1250 flash attention (``flash``)
+# ---------------------------------------------------------------------------
+
+# The kernels' head dims; the tower's (96) is zero-padded to the next one, which leaves spare
+# dims for the mask of the padded keys.
+_FLASH_HEAD_DIMS = (64, 128)
+# The kernels take query lengths in multiples of 64 (and key lengths of 32).
+_FLASH_SEQ_MULTIPLE = 64
+# The kernels address q and k through 1 GiB buffer descriptors: a call's q (bf16) stays below it.
+_FLASH_MAX_BYTES = 1 << 30
+# What one more kernel call costs, in padded-length^2 units of attention work: the launches of
+# a forward + backward and the host time around them against the kernels' rate. Segments of
+# different lengths share a call (the shorter ones padded) while that is cheaper than a call of
+# their own.
+_FLASH_CALL_OVERHEAD = 4 * 1024 * 1024
+# The first spare head dim of a padded key; the queries carry 1.0 there, so the logit of a
+# padded key is this times the softmax scale: far below any real logit, its weight is exactly 0.
+_FLASH_PAD_KEY = -30000.0
+
+# The kernels' entry points once resolved: (forward, backward), or why they cannot run (a str).
+_FLASH_BACKEND = None
+
+
+def _resolve_flash_backend():
+    try:
+        from primus_turbo.pytorch.core.utils import is_gfx1250
+        from primus_turbo.pytorch.kernels.attention import (
+            attention_flydsl_gfx1250_mha_impl as impl,
+        )
+
+        if not torch.cuda.is_available() or not is_gfx1250():
+            return "no gfx1250 GPU"
+        probe = torch.empty(1, _FLASH_SEQ_MULTIPLE, 1, _FLASH_HEAD_DIMS[0], dtype=torch.bfloat16, device="meta")
+        reason = impl.flydsl_gfx1250_unsupported_reason(probe, probe, probe, False)
+        if reason is not None:
+            return str(reason)
+        return impl.flash_attn_flydsl_gfx1250_forward_impl, impl.flash_attn_flydsl_gfx1250_backward_impl
+    except Exception as exc:  # noqa: BLE001 -- no Primus-Turbo, or one without these kernels
+        return f"{type(exc).__name__}: {exc}"
+
+
+def flash_unavailable_reason() -> Optional[str]:
+    """None when Primus-Turbo's gfx1250 flash-attention kernels can run here, else why not.
+    Resolved once per process; the reason is logged once."""
+    global _FLASH_BACKEND
+    if _FLASH_BACKEND is None:
+        _FLASH_BACKEND = _resolve_flash_backend()
+        if isinstance(_FLASH_BACKEND, str):
+            logger.warning(
+                "Muse Spark vision attention: Primus-Turbo's gfx1250 flash attention is not used "
+                f"({_FLASH_BACKEND}); the segments run with scaled_dot_product_attention"
+            )
+    return _FLASH_BACKEND if isinstance(_FLASH_BACKEND, str) else None
+
+
+def _flash_head_dim(head_dim: int) -> Optional[int]:
+    """The kernel head dim for the tower's: the next one above it (at least one spare dim, for
+    the padded keys' mask), None when there is none."""
+    for dim in _FLASH_HEAD_DIMS:
+        if head_dim < dim:
+            return dim
+    return None
+
+
+class _FlashCall(NamedTuple):
+    """One kernel call: ``count`` segments as its batch, each ``length`` rows."""
+
+    count: int
+    length: int  # the segments' padded length, a multiple of _FLASH_SEQ_MULTIPLE
+    offset: int  # the first token, when the call reads the sequence in place (rows is None)
+    rows: Optional[torch.Tensor]  # [count * length] int64: each row's token, the pad row for padding
+
+
+class _FlashPlan(NamedTuple):
+    calls: tuple
+    # [tokens] int64: each token's row among the calls' rows (in call order); None: they are the tokens
+    out_rows: Optional[torch.Tensor]
+    pad_row: bool  # a call pads: q / k / v get one more row, the pad row
+
+
+@lru_cache(maxsize=64)
+def _flash_plan(bounds: tuple, heads: int, kernel_dim: int, device):
+    """How the segments of ``bounds`` run on the flash-attention kernels: a :class:`_FlashPlan`,
+    or None when a segment is too long for one call.
+
+    The kernels take equal-length sequences as a batch ``[count, length, heads, kernel_dim]``
+    with ``length`` a multiple of 64. Each segment is padded to such a length; a padded key
+    carries ``_FLASH_PAD_KEY`` in a spare head dim, which removes it from every softmax, and a
+    padded query's row is dropped. Segments of different padded lengths share a call, padded
+    to the longest, when that costs less than another call (``_FLASH_CALL_OVERHEAD``): the
+    partition of the sorted lengths into runs that minimises calls * overhead + rows * length.
+    A call whose segments are full and adjacent reads the sequence in place; any other call
+    gathers its rows (``rows``), and ``out_rows`` gathers the tokens back. Cached per
+    ``(bounds, heads, kernel_dim, device)``: every layer of a forward reads the same bounds."""
+    step = _FLASH_SEQ_MULTIPLE
+    total = bounds[-1]
+    segments = [(a, e - a) for a, e in zip(bounds[:-1], bounds[1:]) if e > a]
+
+    def padded(n):
+        return -(-n // step) * step
+
+    counts = {}
+    for _, n in segments:
+        counts[padded(n)] = counts.get(padded(n), 0) + 1
+    lengths = sorted(counts)
+    # best[j]: the cheapest way to run the j shortest lengths; a run i..j-1 is one call of lengths[j-1]
+    best, cut = [0.0], [0]
+    for j in range(1, len(lengths) + 1):
+        best.append(float("inf"))
+        cut.append(0)
+        rows = 0
+        for i in range(j - 1, -1, -1):
+            rows += counts[lengths[i]]
+            cost = best[i] + _FLASH_CALL_OVERHEAD + rows * lengths[j - 1] ** 2
+            if cost < best[j]:
+                best[j], cut[j] = cost, i
+    call_length, j = {}, len(lengths)
+    while j > 0:
+        for i in range(cut[j], j):
+            call_length[lengths[i]] = lengths[j - 1]
+        j = cut[j]
+    groups = {}
+    for start, n in segments:
+        groups.setdefault(call_length[padded(n)], []).append((start, n))
+    max_rows = _FLASH_MAX_BYTES // (2 * kernel_dim * heads)
+    calls, placed, base = [], [], 0
+    for length in sorted(groups):
+        most = max_rows // length
+        if most == 0:
+            return None
+        group = groups[length]
+        for first in range(0, len(group), most):
+            chunk = group[first : first + most]
+            in_place = all(n == length for _, n in chunk) and all(
+                b[0] == a[0] + length for a, b in zip(chunk, chunk[1:])
+            )
+            rows = None
+            if not in_place:
+                rows = torch.full((len(chunk), length), total, dtype=torch.int64)
+                for i, (start, n) in enumerate(chunk):
+                    rows[i, :n] = torch.arange(start, start + n)
+                rows = rows.reshape(-1).to(device)
+            calls.append(_FlashCall(len(chunk), length, chunk[0][0], rows))
+            placed.extend((start, n, base + i * length) for i, (start, n) in enumerate(chunk))
+            base += len(chunk) * length
+    if len(calls) == 1 and calls[0].rows is None:
+        out_rows = None  # one in-place call: its rows are the tokens
+    else:
+        out_rows = torch.empty(total, dtype=torch.int64)
+        for start, n, row in placed:
+            out_rows[start : start + n] = torch.arange(row, row + n)
+        out_rows = out_rows.to(device)
+    return _FlashPlan(tuple(calls), out_rows, any(c.rows is not None for c in calls))
+
+
+def _flash_tokens(parts, plan, head_dim, dtype):
+    """The calls' row tensors ``[rows, heads, kernel_dim]`` as ``[tokens, heads, head_dim]`` in
+    ``dtype``: a new tensor."""
+    rows = parts[0] if len(parts) == 1 else torch.cat(parts)
+    rows = rows[:, :, :head_dim]
+    if plan.out_rows is not None:
+        rows = rows.index_select(0, plan.out_rows)
+        return rows if rows.dtype == dtype else rows.to(dtype)
+    return rows.contiguous() if rows.dtype == dtype else rows.to(dtype)
+
+
+class _SegmentFlashAttention(torch.autograd.Function):
+    """Segment attention on the flash-attention kernels: ``[tokens, heads, head_dim]`` query /
+    key / value (fp32 or bf16) to the attention output, same shape and dtype.
+
+    Forward: q / k / v as bf16 with the head dim zero-padded to the kernels' (one copy each),
+    then per call (:func:`_flash_plan`) a view or a row gather and the forward kernel. With a
+    pad row: the queries carry 1.0 in the spare dims and the pad row's key ``_FLASH_PAD_KEY``
+    in the first of them, so a padded key gets weight 0 in every real query's softmax and real
+    keys are untouched (their spare dims are 0). Backward: the output gradient packed the same
+    way (zero in the pad row, so a padded query passes nothing on), the backward kernels, and
+    the real rows of dq / dk / dv gathered back: every token is one row of one call, so no
+    scatter-add is needed. Padded keys take no gradient (their weights are 0)."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, plan, scale, kernel_dim, backend):
+        s, nh, hd = query.shape
+        pad = (0, kernel_dim - hd, 0, 0, 0, 1) if plan.pad_row else (0, kernel_dim - hd)
+        q = F.pad(query.to(torch.bfloat16), pad, value=1.0 if plan.pad_row else 0.0)
+        k = F.pad(key.to(torch.bfloat16), pad)
+        v = F.pad(value.to(torch.bfloat16), pad)
+        if plan.pad_row:
+            k[s, :, hd] = _FLASH_PAD_KEY
+        saved, outs = [], []
+        for call in plan.calls:
+            shape = (call.count, call.length, nh, kernel_dim)
+            if call.rows is None:
+                end = call.offset + call.count * call.length
+                qc, kc, vc = (t[call.offset : end].view(shape) for t in (q, k, v))
+            else:
+                qc, kc, vc = (t.index_select(0, call.rows).view(shape) for t in (q, k, v))
+            out, lse = backend[0](qc, kc, vc, scale, False, -1)
+            saved.append((qc, kc, vc, out, lse))
+            outs.append(out.view(-1, nh, kernel_dim))
+        ctx.saved, ctx.plan, ctx.scale, ctx.backend = saved, plan, scale, backend
+        ctx.sizes = (hd, kernel_dim, query.dtype)
+        return _flash_tokens(outs, plan, hd, query.dtype)
+
+    @staticmethod
+    def backward(ctx, dout):
+        plan = ctx.plan
+        hd, kernel_dim, dtype = ctx.sizes
+        nh = dout.shape[1]
+        pad = (0, kernel_dim - hd, 0, 0, 0, 1) if plan.pad_row else (0, kernel_dim - hd)
+        d = F.pad(dout.to(torch.bfloat16), pad)
+        grads = ([], [], [])
+        for call, (qc, kc, vc, out, lse) in zip(plan.calls, ctx.saved):
+            shape = (call.count, call.length, nh, kernel_dim)
+            if call.rows is None:
+                dc = d[call.offset : call.offset + call.count * call.length].view(shape)
+            else:
+                dc = d.index_select(0, call.rows).view(shape)
+            for parts, g in zip(grads, ctx.backend[1](dc, qc, kc, vc, out, lse, ctx.scale, False, False, -1)):
+                parts.append(g.view(-1, nh, kernel_dim))
+        dq, dk, dv = (_flash_tokens(parts, plan, hd, dtype) for parts in grads)
+        return dq, dk, dv, None, None, None, None
+
+
+def _flash_segment_attention(query, key, value, bounds, scale):
+    """:func:`segment_attention` on the flash-attention kernels, or None when they do not apply
+    (more than one sequence in the batch, a dtype other than fp32 / bf16, a head dim without a
+    kernel, kernels that cannot run here, a segment too long for one call)."""
+    s, b, nh, hd = query.shape
+    if b != 1 or query.dtype not in (torch.float32, torch.bfloat16):
+        return None
+    if key.dtype != query.dtype or value.dtype != query.dtype:
+        return None
+    kernel_dim = _flash_head_dim(hd)
+    if kernel_dim is None or flash_unavailable_reason() is not None:
+        return None
+    plan = _flash_plan(tuple(bounds), nh, kernel_dim, query.device)
+    if plan is None:
+        return None
+    out = _SegmentFlashAttention.apply(
+        query.reshape(s, nh, hd),
+        key.reshape(s, nh, hd),
+        value.reshape(s, nh, hd),
+        plan,
+        float(scale),
+        kernel_dim,
+        _FLASH_BACKEND,
+    )
+    return out.view(s, b, nh * hd)
+
+
 class MuseSparkVisionCoreAttention(MegatronModule):
     """``core_attention`` of the vision layers (see the module docstring). Built by
     Megatron's ``SelfAttention`` (its QKV / output projections, RoPE, TP and selective
@@ -222,8 +489,10 @@ class MuseSparkVisionCoreAttention(MegatronModule):
     Cost: one ``scaled_dot_product_attention`` call per segment length and layer (equal-size
     windows and frames share a call; ``vision_batch_segments: false`` gives the eager
     reference, one call per segment), so an image with partial windows or a micro-batch of
-    images of different sizes still launches several small kernels per layer; a varlen
-    kernel with per-token RoPE would replace these calls."""
+    images of different sizes still launches several small kernels per layer.
+    ``vision_turbo_attention`` (``muse_spark_vision_turbo_attention``) runs the segments on
+    Primus-Turbo's gfx1250 flash-attention kernels instead, usually one call per layer
+    (:func:`_flash_plan`); where they do not apply the layer runs as above."""
 
     def __init__(
         self,
@@ -245,6 +514,7 @@ class MuseSparkVisionCoreAttention(MegatronModule):
         self.layer_number = layer_number
         self.window = config.is_window_layer(layer_number)
         self.batch_equal = bool(getattr(config, "vision_batch_segments", True))
+        self.flash = bool(getattr(config, "vision_turbo_attention", False))
         if softmax_scale is None:
             softmax_scale = config.softmax_scale
         self.scale = softmax_scale if softmax_scale is not None else config.kv_channels**-0.5
@@ -273,5 +543,5 @@ class MuseSparkVisionCoreAttention(MegatronModule):
             )
         # checked by MuseSparkVisionPackedSeqParams.__post_init__
         return segment_attention(
-            query, key, value, cu, self.scale, checked=True, batch_equal=self.batch_equal
+            query, key, value, cu, self.scale, checked=True, batch_equal=self.batch_equal, flash=self.flash
         )

@@ -846,6 +846,165 @@ def test_equal_segments_run_as_one_attention_call(monkeypatch):
     )
 
 
+def _fake_flash_kernels(calls):
+    """Stand-ins for Primus-Turbo's gfx1250 flash-attention forward / backward with their
+    contract ([b, s, h, d] contiguous bf16, s a multiple of 64, d one of the kernels' head dims,
+    no mask) computed in float64 on the CPU. They return fp32, so the packing around them is
+    compared without the kernels' bf16 rounding of the results."""
+
+    def attention(q, k, v, scale):
+        logits = torch.einsum("bqhd,bkhd->bhqk", q.double(), k.double()) * scale
+        return torch.einsum("bhqk,bkhd->bqhd", logits.softmax(-1), v.double()), torch.logsumexp(logits, -1)
+
+    def forward(q, k, v, scale, causal, window_left):
+        assert not causal and window_left == -1
+        for t in (q, k, v):
+            assert t.dtype == torch.bfloat16 and t.is_contiguous() and t.shape == q.shape
+        assert q.shape[1] % 64 == 0 and q.shape[3] in (64, 128)
+        calls.append(tuple(q.shape))
+        out, lse = attention(q, k, v, scale)
+        return out.float().contiguous(), lse.float()
+
+    def backward(dout, q, k, v, out, lse, scale, causal, deterministic, window_left):
+        assert dout.dtype == torch.bfloat16 and dout.shape == q.shape and dout.is_contiguous()
+        with torch.enable_grad():  # a backward runs without the tape
+            qd, kd, vd = (t.double().requires_grad_() for t in (q, k, v))
+            grads = torch.autograd.grad(attention(qd, kd, vd, scale)[0], (qd, kd, vd), dout.double())
+        return tuple(g.float().contiguous() for g in grads)
+
+    return forward, backward
+
+
+def _bf16_values(*shape):
+    """Random fp32 values that bf16 holds exactly (the kernels' input rounding changes nothing)."""
+    return torch.randn(*shape).to(torch.bfloat16).float()
+
+
+@pytest.fixture
+def flash(monkeypatch):
+    """vision_attention with the fake kernels as its flash backend; yields (module, calls)."""
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    calls = []
+    monkeypatch.setattr(va, "_FLASH_BACKEND", _fake_flash_kernels(calls))
+    va._flash_plan.cache_clear()
+    yield va, calls
+    va._flash_plan.cache_clear()
+
+
+def _flash_against_sdpa(va, lengths, scale=0.5, heads=2, head_dim=4, dtype=torch.float32, rtol=2e-5, atol=2e-6):
+    """segment_attention with and without ``flash`` on the same inputs: outputs and gradients."""
+    bounds = [sum(lengths[:i]) for i in range(len(lengths) + 1)]
+    q, k, v = (_bf16_values(bounds[-1], 1, heads, head_dim).to(dtype).requires_grad_() for _ in range(3))
+    seed = _bf16_values(bounds[-1], 1, heads * head_dim).to(dtype)
+    got = va.segment_attention(q, k, v, bounds, scale, flash=True)
+    want = va.segment_attention(q, k, v, bounds, scale, batch_equal=False)
+    assert got.shape == want.shape and got.dtype == want.dtype
+    torch.testing.assert_close(got.float(), want.float(), rtol=rtol, atol=atol)
+    for a, b in zip(torch.autograd.grad(got, (q, k, v), seed), torch.autograd.grad(want, (q, k, v), seed)):
+        assert a.dtype == b.dtype
+        torch.testing.assert_close(a.float(), b.float(), rtol=rtol, atol=atol)
+
+
+def test_flash_attention_pads_and_masks_the_segments(flash):
+    """The segments of an image (full windows, partial ones, the corner) on the flash kernels:
+    one padded call, with the result of the per-segment reference."""
+    va, calls = flash
+    torch.manual_seed(0)
+    lengths = [128, 128, 40, 128, 128, 40, 40, 12]
+    _flash_against_sdpa(va, lengths)
+    # one call: the 8 segments padded to 128 rows; the head dim (4) padded to the kernels' 64
+    assert calls == [(8, 128, 2, 64)]
+    plan = va._flash_plan(tuple(sum(lengths[:i]) for i in range(9)), 2, 64, torch.device("cpu"))
+    assert plan.pad_row and plan.calls[0].rows.shape == (8 * 128,) and plan.out_rows.shape == (644,)
+    # a padded row reads the pad row (the row after the last token)
+    assert plan.calls[0].rows[2 * 128 + 40].item() == 644 and plan.calls[0].rows[2 * 128 + 39].item() == 295
+
+
+def test_flash_attention_groups_lengths_by_cost(flash, monkeypatch):
+    """Lengths share a call while padding is cheaper than a call; with no call overhead every
+    padded length gets its own call, and full adjacent segments are read in place."""
+    va, calls = flash
+    torch.manual_seed(0)
+    monkeypatch.setattr(va, "_FLASH_CALL_OVERHEAD", 0)
+    va._flash_plan.cache_clear()
+    _flash_against_sdpa(va, [128, 128, 40, 128, 128, 40, 40, 12])
+    assert calls[:2] == [(4, 64, 2, 64), (4, 128, 2, 64)]
+    calls.clear()
+    # an in-place call (two full, adjacent segments) beside a gathered one (the 20-row segment)
+    _flash_against_sdpa(va, [128, 128, 20])
+    assert calls[:2] == [(1, 64, 2, 64), (2, 128, 2, 64)]
+    plan = va._flash_plan((0, 128, 256, 276), 2, 64, torch.device("cpu"))
+    assert [c.rows is None for c in plan.calls] == [False, True] and plan.pad_row
+    assert plan.calls[1].offset == 0 and plan.out_rows[:3].tolist() == [64, 65, 66]
+    # the cost: 3 lengths, overhead between "pad the 64s to 128" and "pad everything to 256"
+    monkeypatch.setattr(va, "_FLASH_CALL_OVERHEAD", 3 * 128 * 128)
+    va._flash_plan.cache_clear()
+    plan = va._flash_plan((0, 60, 120, 240, 496), 2, 64, torch.device("cpu"))
+    assert [(c.count, c.length) for c in plan.calls] == [(3, 128), (1, 256)]
+
+
+def test_flash_attention_in_place_and_precisions(flash):
+    """Full segments need no gather and no pad row; a bf16 tower gets bf16 back."""
+    va, calls = flash
+    torch.manual_seed(0)
+    _flash_against_sdpa(va, [64, 64])
+    plan = va._flash_plan((0, 64, 128), 2, 64, torch.device("cpu"))
+    assert plan.out_rows is None and not plan.pad_row and plan.calls == (va._FlashCall(2, 64, 0, None),)
+    _flash_against_sdpa(va, [192], heads=1)  # one frame
+    # bf16 in, bf16 out: equal to the reference up to bf16's rounding of both results
+    _flash_against_sdpa(va, [64, 40, 24], dtype=torch.bfloat16, rtol=3e-2, atol=3e-2)
+    # the tower's head dim (96) takes the 128 kernels
+    calls.clear()
+    _flash_against_sdpa(va, [70], heads=1, head_dim=96, scale=96**-0.5)
+    assert calls[0] == (1, 128, 1, 128)
+
+
+def test_flash_attention_splits_calls_at_the_kernels_buffer_limit(flash, monkeypatch):
+    va, calls = flash
+    torch.manual_seed(0)
+    # room for 128 rows of 2 heads x 64 per call: one 128-row segment, or two of 64
+    monkeypatch.setattr(va, "_FLASH_MAX_BYTES", 2 * 64 * 2 * 128)
+    monkeypatch.setattr(va, "_FLASH_CALL_OVERHEAD", 0)  # every padded length on its own
+    va._flash_plan.cache_clear()
+    _flash_against_sdpa(va, [64, 64, 50, 128])
+    assert calls[:3] == [(2, 64, 2, 64), (1, 64, 2, 64), (1, 128, 2, 64)]
+    # a segment beyond one call: the layer runs without the kernels
+    calls.clear()
+    _flash_against_sdpa(va, [192, 64])
+    assert calls == [] and va._flash_plan((0, 192, 256), 2, 64, torch.device("cpu")) is None
+
+
+def test_flash_attention_falls_back_where_the_kernels_do_not_apply(flash, monkeypatch):
+    va, calls = flash
+    torch.manual_seed(0)
+    q = _bf16_values(64, 2, 2, 4)  # two sequences in the batch
+    torch.testing.assert_close(
+        va.segment_attention(q, q, q, [0, 64], 0.5, flash=True), va.segment_attention(q, q, q, [0, 64], 0.5)
+    )
+    wide = _bf16_values(64, 1, 1, 128)  # no kernel head dim above 128
+    va.segment_attention(wide, wide, wide, [0, 64], 0.5, flash=True)
+    half = _bf16_values(64, 1, 2, 4).half()
+    va.segment_attention(half, half, half, [0, 64], 0.5, flash=True)
+    assert calls == []
+    assert va._flash_head_dim(96) == 128 and va._flash_head_dim(64) == 128 and va._flash_head_dim(16) == 64
+    # kernels that cannot run here: the reason is kept, the attention runs without them
+    monkeypatch.setattr(va, "_FLASH_BACKEND", "no gfx1250 GPU")
+    assert va.flash_unavailable_reason() == "no gfx1250 GPU"
+    q = _bf16_values(64, 1, 2, 4)
+    torch.testing.assert_close(
+        va.segment_attention(q, q, q, [0, 64], 0.5, flash=True), va.segment_attention(q, q, q, [0, 64], 0.5)
+    )
+    assert calls == []
+    # resolved from Primus-Turbo once; without a gfx1250 GPU that is a reason, never an error
+    monkeypatch.setattr(va, "_FLASH_BACKEND", None)
+    if not torch.cuda.is_available():
+        assert isinstance(va.flash_unavailable_reason(), str)
+
+
 def _text_config(**kw):
     """The text-config attributes vision_config_from_text_config reads."""
     base = dict(
@@ -907,6 +1066,12 @@ def test_vision_config_from_text_config():
         _text_config(muse_spark_vision_fields=small, muse_spark_vision_linear_backend="te")
     )
     assert te.vision_linear_backend == "te"
+    # the attention switches follow the text config's flags (batched segments on, Turbo kernels off)
+    assert (c.vision_batch_segments, c.vision_turbo_attention) == (True, False)
+    on = vision_config_from_text_config(
+        _text_config(muse_spark_vision_fields=small, muse_spark_vision_turbo_attention=True)
+    )
+    assert on.vision_turbo_attention is True
     with pytest.raises(ValueError, match="unknown Muse Spark vision config fields"):
         vision_config_from_text_config(_text_config(), dict(small, bogus=1))
 
@@ -1457,6 +1622,11 @@ def test_the_vision_core_attention_guards():
     with pytest.raises(ValueError, match="no window segments"):
         window(q, q, q, packed_seq_params=p)
     assert full(q, q, q, packed_seq_params=p).shape == (6, 1, 8)
+    # the Turbo kernels are asked for by the config (vision_turbo_attention), off without it
+    assert full.flash is False
+    cfg3 = _Cfg()
+    cfg3.vision_turbo_attention = True
+    assert MuseSparkVisionCoreAttention(cfg3, 2).flash is True
 
 
 def test_the_image_merge_matches_hf_inputs_embeds(_one_rank, monkeypatch):

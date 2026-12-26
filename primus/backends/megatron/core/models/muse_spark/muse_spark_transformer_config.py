@@ -218,6 +218,16 @@ class MuseSparkTransformerConfig(TransformerConfig):
     segment, fewer and larger kernel launches. False: one call per segment (the eager
     reference)."""
 
+    muse_spark_vision_turbo_attention: bool = False
+    """The vision attention runs on Primus-Turbo's gfx1250 flash-attention kernels (FlyDSL: bf16
+    operands on the matrix cores, fp32 accumulation) instead of
+    ``scaled_dot_product_attention``: the tower's head dim (96) zero-padded to the kernels' 128,
+    each window / frame padded to a multiple of 64 rows with the padded keys masked through a
+    spare head dim, usually one kernel call per layer. The kernels take and return bf16, so an
+    fp32 tower (``muse_spark_vision_fp32``) rounds its queries, keys, values and attention
+    output to bf16 there; its weights, residual stream and norms stay fp32. Where the kernels
+    do not apply (another GPU, no Primus-Turbo, CPU) the attention runs as without the flag."""
+
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
     linears, torch LayerNorm) or ``te`` (Transformer Engine's); the same parameter names."""
@@ -255,6 +265,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision_trainable",
             "muse_spark_vision_fp32",
             "muse_spark_vision_batch_segments",
+            "muse_spark_vision_turbo_attention",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
             "embedding_norm",

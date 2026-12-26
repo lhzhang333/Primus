@@ -104,6 +104,10 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     """Attention segments of one length (equal windows, equal frames) run as one call
     (``muse_spark_vision_batch_segments``; ``vision_attention.segment_attention``). False: one
     call per segment."""
+    vision_turbo_attention: bool = False
+    """The attention segments run on Primus-Turbo's gfx1250 flash-attention kernels where they
+    apply (``muse_spark_vision_turbo_attention``; ``vision_attention._flash_plan``), else as
+    without it."""
 
     def __post_init__(self):
         if self.vision_layer_types is None:
@@ -181,6 +185,7 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
     kw.update(fields)
     kw["perception_norm_fused"] = config_flag(text_config, "muse_spark_fused_attn_norm", True)
     kw["vision_batch_segments"] = config_flag(text_config, "muse_spark_vision_batch_segments", True)
+    kw["vision_turbo_attention"] = config_flag(text_config, "muse_spark_vision_turbo_attention", False)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:
         kw["vision_linear_backend"] = backend
