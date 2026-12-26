@@ -118,6 +118,7 @@ GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
 | `PRIMUS_SFT_LENGTH_BUCKET` | `0` | sort windows of this many global batches by length before batching (for `MBS` > 1) |
 | `PRIMUS_SFT_ROWS_HEAD` | `true` | the LM head and the loss on the answer tokens only; `false`: the head on every position |
 | `PRIMUS_SFT_NONBLOCKING_BATCH` | `true` | the batch copied to the GPU without waiting for it, the image merge from the host copy of the token ids (`sft_nonblocking_batch`): the next step's forward is launched while the optimizer runs; the same bits; `false`: blocking copies and device read-backs |
+| `PRIMUS_DDP_SKIP_SINGLE_RANK` | `true` | one GPU is one data-parallel rank: the buckets' gradient reduce-scatter and parameter all-gather are identities and are not issued (`ddp_skip_single_rank_grad_reduce`); the same bits; `false`: issue them |
 | `PRIMUS_VISION_FP32` | `true` | the recipe's fp32 vision tower; `false`: a bf16 tower |
 | `PRIMUS_VISION_TURBO_ATTENTION` | `true` | the tower's attention on Primus-Turbo's FlyDSL flash-attention kernels (`muse_spark_vision_turbo_attention`); an fp32 tower rounds q / k / v and the attention output to bf16 there; `false`: `scaled_dot_product_attention` |
 | `PRIMUS_VISION_FUSED_ATTENTION` | `true` | every vision layer's QKV split, RoPE and the flash kernels' packing / unpacking as four Triton kernels (`muse_spark_vision_fused_attention`; needs `PRIMUS_VISION_TURBO_ATTENTION`); `false`: Megatron's attention forward around the flash kernels |

@@ -26,6 +26,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # The batch is copied to the GPU without waiting for it and the image merge reads the token ids on
 # the host (sft_nonblocking_batch): the next step's forward is launched while the optimizer runs.
 # PRIMUS_SFT_NONBLOCKING_BATCH=false gives the trainer's default, blocking copies.
+# One GPU is one data-parallel rank: the gradient reduce-scatter and the parameter all-gather of every
+# bucket are identities and are skipped (ddp_skip_single_rank_grad_reduce; ~120 collective calls a step
+# on the host). PRIMUS_DDP_SKIP_SINGLE_RANK=false issues them. Groups of two or more ranks are unchanged.
 #
 # Memory: 403-412 GB of the 432 GB at 64 experts and MBS 1. MBS 2 needs PRIMUS_NUM_EXPERTS=32
 # (peak 350 GB) and takes 4-8% less time per sample there; PRIMUS_SFT_LENGTH_BUCKET then puts
@@ -130,6 +133,8 @@ modules:
       gradient_accumulation_fusion: false
       grad_accum_group: 2
       grad_accum_first_write: true
+      # one rank: the buckets' reduce-scatter / all-gather are identities (see the header)
+      ddp_skip_single_rank_grad_reduce: ${PRIMUS_DDP_SKIP_SINGLE_RANK:true}
 
       # benchmark only (as the pretraining proxy): no NaN check, no host waits
       check_for_nan_in_loss_and_grad: false
