@@ -115,6 +115,7 @@ muse_spark_vision_batch_segments: true   # equal-size attention windows / frames
 muse_spark_vision_turbo_attention: false # the attention on Primus-Turbo's gfx1250 flash-attention kernels (bf16 operands)
 muse_spark_vision_fused_attention: false # with turbo_attention: QKV split + RoPE + packing as one launch around the flash kernels
 muse_spark_vision_bf16x3_gemm: false     # an fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (gfx1250)
+muse_spark_vision_lean_layers: false     # with fused_attention: the layers' operations as one loop (same bits, no module calls between them)
 muse_spark_vision_linear_backend: local  # local (Megatron's parallel linears, torch LayerNorm) or te
 muse_spark_vision_fields: null           # the tower's sizes; null: the loaded checkpoint's record (required then)
 muse_spark_image_token_id: 200092        # image placeholder (forward_with_images merges features there)

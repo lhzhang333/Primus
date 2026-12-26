@@ -75,6 +75,7 @@ from primus.backends.megatron.core.transformer.muse_spark.vision_attention impor
     MuseSparkVisionPackedSeqParams,
     MuseSparkVisionSelfAttention,
 )
+from primus.backends.megatron.core.transformer.muse_spark.vision_lean import lean_stack
 from primus.backends.megatron.core.transformer.muse_spark.vision_linear import (
     MuseSparkVisionColumnParallelLinear,
     MuseSparkVisionRowParallelLinear,
@@ -204,7 +205,9 @@ class MuseSparkVisionModel(MegatronModule):
     (frames, rows, columns in patches); returns ``(patches / merge**2, hidden * merge**2)``.
 
     Its layers are Megatron's ``TransformerBlock`` / ``TransformerLayer`` / ``SelfAttention`` /
-    ``MLP`` (TP and recompute come from them).
+    ``MLP`` (TP and recompute come from them). With ``vision_lean_layers`` the same operations
+    of the built layers run as one loop where that applies (``vision_lean.lean_stack``), else
+    through the block.
 
     New math: the NaViT input and output stages, which Megatron's vision models
     (``CLIPViTModel``, RADIO: a class token and one fixed grid) do not have: a linear patch
@@ -282,15 +285,18 @@ class MuseSparkVisionModel(MegatronModule):
             frame_bounds=cu_cpu.tolist(),
             window_bounds=cu_window.tolist(),
         )
-        hidden = self.decoder(
-            hidden_states=hidden.unsqueeze(1),
-            attention_mask=None,
-            rotary_pos_emb=rotary,
-            packed_seq_params=params,
-        )
-        if isinstance(hidden, tuple):
-            hidden = hidden[0]
-        hidden = hidden.squeeze(1)[torch.argsort(window_index)]
+        out = lean_stack(self.decoder, hidden, rotary, params) if cfg.vision_lean_layers else None
+        if out is None:
+            out = self.decoder(
+                hidden_states=hidden.unsqueeze(1),
+                attention_mask=None,
+                rotary_pos_emb=rotary,
+                packed_seq_params=params,
+            )
+            if isinstance(out, tuple):
+                out = out[0]
+            out = out.squeeze(1)
+        hidden = out[torch.argsort(window_index)]
         hidden = self.ln_post(hidden)
         return pixel_shuffle(hidden, grid_cpu, cfg.merge_size, checked=True)
 

@@ -75,6 +75,9 @@ modules:
       # the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (16 significant
       # bits of both operands; no effect on a bf16 tower)
       muse_spark_vision_bf16x3_gemm: ${PRIMUS_VISION_BF16X3_GEMM:true}
+      # the layers' operations as one loop instead of through Megatron's layer modules: the same
+      # kernels and bits, without the host time between them (the tower's forward is host-bound)
+      muse_spark_vision_lean_layers: ${PRIMUS_VISION_LEAN_LAYERS:true}
       hidden_dropout: 0.0
       attention_dropout: 0.0
 

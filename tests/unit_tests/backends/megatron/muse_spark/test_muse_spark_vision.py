@@ -1601,6 +1601,280 @@ def test_the_vision_layers_run_their_linears_as_bf16x3(_one_rank, bf16x3):
     assert gemms == []
 
 
+# ---------------------------------------------------------------- the lean layer loop
+@pytest.fixture
+def lean(fused, monkeypatch):
+    """The vision model with a counted ``lean_stack`` on the fused attention's fake kernels;
+    yields (vision_lean, took): ``took`` gets one bool per call, whether the loop ran."""
+    from primus.backends.megatron.core.models.muse_spark import (
+        muse_spark_vision_model as vm,
+    )
+    from primus.backends.megatron.core.transformer.muse_spark import vision_lean as vn
+
+    took = []
+
+    def counted(*args):
+        out = vn.lean_stack(*args)
+        took.append(out is not None)
+        return out
+
+    monkeypatch.setattr(vm, "lean_stack", counted)
+    yield vn, took
+
+
+def _lean_towers(**flags):
+    """Two towers with the same weights and flags: through Megatron's block, and the lean loop."""
+    flags = dict(muse_spark_vision_fused_attention=True, **flags)
+    _, block = _vision_towers(**flags)
+    _, loop = _vision_towers(muse_spark_vision_lean_layers=True, **flags)
+    return block, loop
+
+
+def _same_bits(want, got):
+    """Features and parameter gradients of two tower steps are the same bits."""
+    assert got[0].dtype == want[0].dtype and torch.equal(got[0], want[0])
+    assert got[1].keys() == want[1].keys()
+    for name, ref in want[1].items():
+        assert torch.equal(got[1][name], ref), name
+
+
+_LEAN_GRID = torch.tensor([[1, 4, 6], [1, 8, 8]])  # windows of two sizes, two frames
+
+
+def _lean_inputs(tower):
+    torch.manual_seed(1)
+    return torch.randn(24 + 64, tower.patch_embed.in_features), torch.randn(6 + 16, 256)
+
+
+def test_the_lean_layers_are_megatrons_layers_bit_for_bit(_one_rank, lean):
+    """The loop launches what the block's modules launch: the same features and gradients."""
+    vn, took = lean
+    block, loop = _lean_towers()
+    assert loop.state_dict().keys() == block.state_dict().keys()
+    pixels, probe = _lean_inputs(block)
+    want = _tower_step(block, pixels, _LEAN_GRID, probe)
+    assert took == []  # without the flag the model does not ask
+    _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    # the plan is kept: the second step runs the loop again, on new values
+    pixels = pixels.flip(0)
+    _same_bits(_tower_step(block, pixels, _LEAN_GRID, probe), _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert took == [True, True]
+    plan = vn._PLANS[loop.decoder]
+    assert len(plan.layers) == len(loop.decoder.layers) and plan.window is not None and plan.frame is not None
+    # a bf16 tower
+    block.bfloat16(), loop.bfloat16()
+    want = _tower_step(block, pixels.bfloat16(), _LEAN_GRID, probe)
+    got = _tower_step(loop, pixels.bfloat16(), _LEAN_GRID, probe)
+    assert took == [True] * 3 and got[0].dtype == torch.bfloat16
+    _same_bits(want, got)
+    # the tower in eval mode under autograd
+    block.float().eval(), loop.float().eval()
+    out = loop(pixels, _LEAN_GRID)
+    assert took[-1] and torch.equal(out, block(pixels, _LEAN_GRID))
+
+
+def test_the_lean_layers_run_their_bf16x3_linears(_one_rank, lean, bf16x3):
+    _, took = lean
+    _, gemms, _ = bf16x3
+    block, loop = _lean_towers(muse_spark_vision_bf16x3_gemm=True)
+    pixels, probe = _lean_inputs(block)
+    want = _tower_step(block, pixels, _LEAN_GRID, probe)
+    through_block = len(gemms)
+    assert through_block == 3 * (4 * 9)  # four linears a layer; forward, dgrad and wgrad
+    _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert took == [True] and len(gemms) == 2 * through_block
+
+
+def _ddp_pre_hook(seen):
+    """A forward pre-hook that reads as Megatron DDP's (``overlap_param_gather``)."""
+
+    def hook(module, *unused):
+        seen.append(module)
+
+    hook.__module__ = "megatron.core.distributed.distributed_data_parallel"
+    return hook
+
+
+def test_the_lean_layers_keep_the_pre_hooks_of_what_they_read(_one_rank, lean):
+    """DDP hooks every module; the loop runs the hooks of the modules whose weights it reads, in
+    Megatron's order, and declines any other hook on a module it does not call."""
+    _, took = lean
+    block, loop = _lean_towers()
+    pixels, probe = _lean_inputs(block)
+    seen = {}
+    for tower in (block, loop):
+        hook = _ddp_pre_hook(seen.setdefault(tower, []))
+        for module in tower.modules():
+            module.register_forward_pre_hook(hook)
+    _same_bits(_tower_step(block, pixels, _LEAN_GRID, probe), _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert took == [True]
+
+    def owners(tower):
+        names = {module: name for name, module in tower.named_modules()}
+        return [names[m] for m in seen[tower] if any(True for _ in m.parameters(recurse=False))]
+
+    assert owners(loop) == owners(block)
+    assert sum(name.endswith("linear_fc2") for name in owners(loop)) == len(loop.decoder.layers)
+    # the modules without parameters are not called (their DDP hooks cover nothing)
+    assert loop.decoder not in seen[loop] and loop.decoder.layers[0] not in seen[loop]
+    want = _tower_step(block, pixels, _LEAN_GRID, probe)
+
+    def declines(handle):
+        got = _tower_step(loop, pixels, _LEAN_GRID, probe)
+        handle.remove()
+        assert took[-1] is False
+        _same_bits(want, got)
+
+    layer = loop.decoder.layers[1]
+    calls = []
+    declines(layer.register_forward_pre_hook(lambda module, args: calls.append("pre")))
+    declines(layer.mlp.register_forward_hook(lambda module, args, out: calls.append("post")))
+    declines(layer.self_attention.linear_proj.register_forward_hook(lambda module, args, out: None))
+    declines(layer.mlp.linear_fc1.register_full_backward_hook(lambda module, gin, gout: None))
+    declines(torch.nn.modules.module.register_module_forward_hook(lambda module, args, out: None))
+    assert calls == ["pre", "post"]  # run by Megatron's block
+    # a hook on a norm needs nothing: the loop calls the norms
+    handle = layer.input_layernorm.register_forward_hook(lambda module, args, out: calls.append("norm"))
+    _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    handle.remove()
+    assert took[-1] is True and calls[-1] == "norm"
+
+
+def test_the_lean_layers_follow_frozen_parameters(_one_rank, lean):
+    _, took = lean
+    block, loop = _lean_towers()
+    pixels, probe = _lean_inputs(block)
+    # a frozen QKV weight: Megatron's frozen-weight linear gives its bias no gradient either
+    for tower in (block, loop):
+        tower.decoder.layers[0].self_attention.linear_qkv.weight.requires_grad_(False)
+        tower.decoder.layers[1].mlp.linear_fc2.weight.requires_grad_(False)
+    want = _tower_step(block, pixels, _LEAN_GRID, probe)
+    assert "decoder.layers.0.self_attention.linear_qkv.bias" not in want[1]
+    assert "decoder.layers.1.mlp.linear_fc2.bias" in want[1]
+    _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    # a frozen tower: no graph at all
+    for tower in (block, loop):
+        tower.requires_grad_(False)
+    out = loop(pixels, _LEAN_GRID)
+    assert not out.requires_grad and torch.equal(out, block(pixels, _LEAN_GRID))
+    assert took == [True, True]
+
+
+def test_the_lean_layers_decline_what_they_do_not_cover(_one_rank, lean, monkeypatch, caplog):
+    import logging
+
+    from megatron.core.transformer.mlp import MLP
+
+    vn, took = lean
+    va = vn._va
+    block, loop = _lean_towers()
+    pixels, probe = _lean_inputs(block)
+    want = _tower_step(block, pixels, _LEAN_GRID, probe)
+
+    def through_the_block(tower=loop):
+        got = _tower_step(tower, pixels, _LEAN_GRID, probe)
+        assert took[-1] is False
+        _same_bits(want, got)
+
+    # no autograd: Megatron's residual additions run under enable_grad, the loop's would not
+    with torch.no_grad():
+        out = loop(pixels, _LEAN_GRID)
+        assert took[-1] is False and torch.equal(out, block(pixels, _LEAN_GRID))
+    # the fused attention cannot run
+    with monkeypatch.context() as m:
+        m.setattr(va, "_FUSED_KERNELS", "ImportError: no triton")
+        through_the_block()
+    _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert took[-1] is True
+    # a replaced module is seen at the next call, and so is its return
+    mlp = loop.decoder.layers[1].mlp
+    original = mlp.linear_fc1
+
+    class Wrapped(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x):
+            return self.inner(x)
+
+    with caplog.at_level(logging.WARNING):
+        mlp.linear_fc1 = Wrapped(original)
+        got = _tower_step(loop, pixels, _LEAN_GRID, probe)  # the wrapper renames two parameters
+    assert took[-1] is False and torch.equal(got[0], want[0])
+    assert all(torch.equal(a, b) for a, b in zip(got[1].values(), want[1].values()))
+    assert "layer 2: linear_fc1 is a Wrapped" in caplog.text
+    mlp.linear_fc1 = original
+    _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
+    assert took[-1] is True
+    # what a layer was built with
+    for change, reason in (
+        (lambda tower: setattr(tower.decoder.layers[2], "recompute_mlp", True), "layer 3: it recomputes"),
+        (
+            lambda tower: setattr(tower.decoder.layers[0].mlp.linear_fc2, "skip_bias_add", False),
+            "linear_fc2 adds",
+        ),
+        (
+            lambda tower: setattr(tower.decoder.config, "fp32_residual_connection", True),
+            "fp32_residual_connection",
+        ),
+        (lambda tower: setattr(tower.decoder, "final_layernorm", torch.nn.Identity()), "final norm"),
+    ):
+        _, other = _lean_towers()
+        change(other)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            assert vn.lean_stack(other.decoder, torch.randn(24, 64), torch.randn(24, 1, 1, 16), None) is None
+        assert reason in caplog.text, (reason, caplog.text)
+    # a forward that a patch replaced
+    _, other = _lean_towers()
+    megatrons = MLP.forward
+
+    def patched(self, *args, **kwargs):
+        return megatrons(self, *args, **kwargs)
+
+    caplog.clear()
+    with monkeypatch.context() as m, caplog.at_level(logging.WARNING):
+        m.setattr(MLP, "forward", patched)
+        through_the_block(other)
+    assert "its MLP's forward is not Megatron's" in caplog.text
+    # without the fused attention the flag does nothing
+    _, other = _vision_towers(muse_spark_vision_lean_layers=True)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        through_the_block(other)
+    assert "its attention is not the fused vision attention" in caplog.text
+
+
+def test_the_lean_linear_is_megatrons_linear_function(_one_rank):
+    from megatron.core.tensor_parallel.layers import (
+        linear_with_frozen_weight,
+        linear_with_grad_accumulation_and_async_allreduce,
+    )
+
+    from primus.backends.megatron.core.transformer.muse_spark.vision_lean import _Linear
+
+    torch.manual_seed(0)
+    x, seed = torch.randn(24, 1, 16, requires_grad=True), torch.randn(24, 1, 8)
+    weight, bias = torch.randn(8, 16, requires_grad=True), torch.randn(8, requires_grad=True)
+    kw = dict(gradient_accumulation_fusion=False, allreduce_dgrad=False, sequence_parallel=False)
+    want = linear_with_grad_accumulation_and_async_allreduce(x, weight, bias, **kw)
+    got = _Linear.apply(x.view(24, 16), weight, bias)
+    assert torch.equal(got, want.view(24, 8))
+    for a, b in zip(
+        torch.autograd.grad(got, (x, weight, bias), seed.view(24, 8)),
+        torch.autograd.grad(want, (x, weight, bias), seed),
+    ):
+        assert torch.equal(a, b)
+    # a frozen weight: the input gradient only
+    frozen = weight.detach()
+    want = linear_with_frozen_weight(x, frozen, None, tp_group=None, **kw)
+    got = _Linear.apply(x.view(24, 16), frozen, None)
+    assert torch.equal(got, want.view(24, 8))
+    (a,), (b,) = torch.autograd.grad(got, x, seed.view(24, 8)), torch.autograd.grad(want, x, seed)
+    assert torch.equal(a, b)
+
+
 def _text_config(**kw):
     """The text-config attributes vision_config_from_text_config reads."""
     base = dict(
