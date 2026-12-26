@@ -119,6 +119,7 @@ GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
 | `PRIMUS_SFT_ROWS_HEAD` | `true` | the LM head and the loss on the answer tokens only; `false`: the head on every position |
 | `PRIMUS_VISION_FP32` | `true` | the recipe's fp32 vision tower; `false`: a bf16 tower |
 | `PRIMUS_VISION_TURBO_ATTENTION` | `true` | the tower's attention on Primus-Turbo's FlyDSL flash-attention kernels (`muse_spark_vision_turbo_attention`); an fp32 tower rounds q / k / v and the attention output to bf16 there; `false`: `scaled_dot_product_attention` |
+| `PRIMUS_VISION_FUSED_ATTENTION` | `true` | every vision layer's QKV split, RoPE and the flash kernels' packing / unpacking as four Triton kernels (`muse_spark_vision_fused_attention`; needs `PRIMUS_VISION_TURBO_ATTENTION`); `false`: Megatron's attention forward around the flash kernels |
 | `PRIMUS_VISION_BF16X3_GEMM` | `true` | the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (`muse_spark_vision_bf16x3_gemm`); no effect on a bf16 tower; `false`: fp32 GEMMs |
 | `PRIMUS_NUM_EXPERTS` | `64` | experts per layer; `32` leaves the memory that `MBS=2` needs |
 | `MBS`, `GBS` | `1`, `2` | micro / global batch size |
