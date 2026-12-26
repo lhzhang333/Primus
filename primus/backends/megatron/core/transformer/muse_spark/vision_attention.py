@@ -428,7 +428,10 @@ class _SegmentFlashAttention(torch.autograd.Function):
             out, lse = backend[0](qc, kc, vc, scale, False, -1)
             saved.append((qc, kc, vc, out, lse))
             outs.append(out.view(-1, nh, kernel_dim))
-        ctx.saved, ctx.plan, ctx.scale, ctx.backend = saved, plan, scale, backend
+        # with the saved tensors, not as attributes of ctx: a backward without retain_graph
+        # releases them, where attributes would live as long as the graph does
+        ctx.save_for_backward(*(t for call in saved for t in call))
+        ctx.plan, ctx.scale, ctx.backend = plan, scale, backend
         ctx.sizes = (hd, kernel_dim, query.dtype)
         return _flash_tokens(outs, plan, hd, query.dtype)
 
@@ -440,7 +443,9 @@ class _SegmentFlashAttention(torch.autograd.Function):
         pad = (0, kernel_dim - hd, 0, 0, 0, 1) if plan.pad_row else (0, kernel_dim - hd)
         d = F.pad(dout.to(torch.bfloat16), pad)
         grads = ([], [], [])
-        for call, (qc, kc, vc, out, lse) in zip(plan.calls, ctx.saved):
+        saved = ctx.saved_tensors
+        for i, call in enumerate(plan.calls):
+            qc, kc, vc, out, lse = saved[5 * i : 5 * i + 5]
             shape = (call.count, call.length, nh, kernel_dim)
             if call.rows is None:
                 dc = d[call.offset : call.offset + call.count * call.length].view(shape)

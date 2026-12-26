@@ -966,6 +966,22 @@ def test_flash_attention_in_place_and_precisions(flash):
     assert calls[0] == (1, 128, 1, 128)
 
 
+def test_flash_attention_releases_its_buffers_with_the_graph(flash):
+    """The kernels' operands and results are saved tensors: a backward frees them (a second
+    one needs retain_graph), as autograd's own nodes do; as attributes of the node they would
+    stay allocated for as long as anything holds the graph."""
+    va, _ = flash
+    torch.manual_seed(0)
+    q, k, v = (_bf16_values(104, 1, 2, 4).requires_grad_() for _ in range(3))
+    out = va.segment_attention(q, k, v, [0, 64, 104], 0.5, flash=True)
+    seed = torch.ones_like(out)
+    first = torch.autograd.grad(out, (q, k, v), seed, retain_graph=True)
+    for a, b in zip(first, torch.autograd.grad(out, (q, k, v), seed)):
+        torch.testing.assert_close(a, b)
+    with pytest.raises(RuntimeError, match="second time"):
+        torch.autograd.grad(out, (q, k, v), seed)
+
+
 def test_flash_attention_splits_calls_at_the_kernels_buffer_limit(flash, monkeypatch):
     va, calls = flash
     torch.manual_seed(0)
@@ -1053,6 +1069,7 @@ def bf16x3(monkeypatch):
     gemms, splits = [], []
     monkeypatch.setattr(vl, "_BACKEND", _fake_bf16x3_kernels(gemms, splits))
     monkeypatch.setattr(vl, "_DEVICE", "cpu")  # the fakes run on the CPU
+    monkeypatch.setattr(vl, "_MIN_WORK", 0)  # the tests' tensors are small
     yield vl, gemms, splits
 
 
@@ -1097,6 +1114,22 @@ def test_the_bf16x3_linear_is_the_fp32_linear_to_16_bits(bf16x3):
     gemms.clear()
     vl.bf16x3_linear(SimpleNamespace(), x.detach(), w).sum().backward()
     assert len(gemms) == 6 and [g[:2] for g in gemms[3:]] == [(True, False)] * 3
+
+
+def test_the_bf16x3_linear_releases_its_pieces_with_the_graph(bf16x3):
+    """The activation's and the weight's pieces are saved tensors: a backward frees them (a
+    second one needs retain_graph), as autograd's own nodes do."""
+    vl, _, _ = bf16x3
+    torch.manual_seed(0)
+    x = torch.randn(6, 12, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(10, 12))
+    out = vl.bf16x3_linear(SimpleNamespace(), x, w)
+    seed = torch.randn(6, 10)
+    first = torch.autograd.grad(out, (x, w), seed, retain_graph=True)
+    for a, b in zip(first, torch.autograd.grad(out, (x, w), seed)):
+        torch.testing.assert_close(a, b)
+    with pytest.raises(RuntimeError, match="second time"):
+        torch.autograd.grad(out, (x, w), seed)
 
 
 def test_the_bf16x3_weight_gradient_goes_into_main_grad(bf16x3, monkeypatch):
@@ -1228,6 +1261,11 @@ def test_the_bf16x3_linear_declines_what_it_does_not_cover(bf16x3, monkeypatch):
     monkeypatch.setattr(vl, "_MAX_NUMEL", 4 * 12)  # a tensor the split kernel's 32-bit offsets cannot address
     assert vl.bf16x3_linear(holder, x, w) is None
     monkeypatch.setattr(vl, "_MAX_NUMEL", 2**31)
+    monkeypatch.setattr(vl, "_MIN_WORK", 4 * 10 * 12 + 1)  # too little work: one fp32 GEMM is faster
+    assert vl.bf16x3_linear(holder, x, w) is None
+    monkeypatch.setattr(vl, "_MIN_WORK", 4 * 10 * 12)
+    assert vl.bf16x3_linear(holder, x, w) is not None
+    gemms.clear()
     monkeypatch.setattr(vl, "_DEVICE", "cuda")  # the kernels read GPU memory
     assert vl.bf16x3_linear(holder, x, w) is None
     monkeypatch.setattr(vl, "_DEVICE", "cpu")

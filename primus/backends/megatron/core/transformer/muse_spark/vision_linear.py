@@ -31,9 +31,10 @@ for the norms).
 
 :class:`MuseSparkVisionColumnParallelLinear` / :class:`MuseSparkVisionRowParallelLinear` are
 Megatron's parallel linears with this GEMM where it applies: fp32 input and weight on a
-gfx1250 GPU with Primus-Turbo, no tensor-parallel communication inside the GEMM. Anywhere
-else (a bf16 tower, another GPU, the CPU, TP > 1 with sequence parallelism) they are
-Megatron's linears unchanged.
+gfx1250 GPU with Primus-Turbo, an input large enough to gain (a few hundred patches or more),
+no tensor-parallel communication inside the GEMM. Anywhere else (a bf16 tower, another GPU,
+the CPU, a small image, TP > 1 with sequence parallelism) they are Megatron's linears
+unchanged.
 """
 
 import logging
@@ -60,6 +61,10 @@ _BACKEND = None
 _DEVICE = "cuda"
 # The split kernel addresses a tensor with 32-bit offsets.
 _MAX_NUMEL = 2**31
+# Below this much work (rows x in x out) the fp32 GEMM is the faster one: forward and backward
+# are nine bf16 GEMMs and three splits against three fp32 GEMMs, and the launches cost more than
+# the matrix cores save (MI455X: the two meet at 5e9..6.5e9; a 32x32-patch image is 2e9..1.4e10).
+_MIN_WORK = 6 * 10**9
 # Optimizer steps seen in this process (any torch optimizer): part of the weight pieces' key.
 _OPTIMIZER_STEPS = [0]
 _STEP_HOOK = []
@@ -171,9 +176,9 @@ class _Bf16x3Linear(torch.autograd.Function):
         out = _gemm3(gemm, x_pieces, (w_hi, w_lo), False, True)
         if bias is not None:
             out += bias
-        ctx.save_for_backward(weight)
-        # intermediates, not inputs or outputs: kept without autograd's bookkeeping
-        ctx.pieces = (x_pieces, (w_hi, w_lo))
+        # the pieces go with the saved tensors: a backward without retain_graph releases them,
+        # where attributes of ctx would live as long as the graph does
+        ctx.save_for_backward(weight, x_pieces[0], x_pieces[1], w_hi, w_lo)
         ctx.backend = backend
         ctx.shape = x.shape
         return out.view(*x.shape[:-1], out.shape[-1])
@@ -185,8 +190,8 @@ class _Bf16x3Linear(torch.autograd.Function):
             hand_over,
         )
 
-        (weight,) = ctx.saved_tensors
-        x_pieces, w_pieces = ctx.pieces
+        weight, x_hi, x_lo, w_hi, w_lo = ctx.saved_tensors
+        x_pieces, w_pieces = (x_hi, x_lo), (w_hi, w_lo)
         gemm, split = ctx.backend
         need_x, need_w, need_b = ctx.needs_input_grad[:3]
         g = _rows(grad if grad.dtype == torch.float32 else grad.float())
@@ -210,9 +215,10 @@ class _Bf16x3Linear(torch.autograd.Function):
 def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
     """``F.linear(input, weight, bias)`` as :class:`_Bf16x3Linear`, or None where it does not
     apply: operands that are not fp32 on a gfx1250 GPU, no Primus-Turbo, an FSDP2-sharded
-    weight, a tensor too large for the split kernel, or tensor-parallel work inside Megatron's
-    linear (``kwargs``: the arguments Megatron's parallel linears pass to their GEMM).
-    ``holder``: the module that keeps the weight's pieces."""
+    weight, an input too small to gain (``_MIN_WORK``), a tensor too large for the split
+    kernel, or tensor-parallel work inside Megatron's linear (``kwargs``: the arguments
+    Megatron's parallel linears pass to their GEMM). ``holder``: the module that keeps the
+    weight's pieces."""
     if (
         input.dtype != torch.float32
         or weight.dtype != torch.float32
@@ -232,6 +238,8 @@ def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
     ):
         return None
     rows = input.numel() // weight.shape[1]
+    if rows * weight.numel() < _MIN_WORK:
+        return None
     if max(input.numel(), weight.numel(), rows * weight.shape[0]) >= _MAX_NUMEL:
         return None
     if bf16x3_unavailable_reason() is not None:
