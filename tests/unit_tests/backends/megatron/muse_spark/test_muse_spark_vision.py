@@ -1033,6 +1033,282 @@ def test_flash_attention_falls_back_where_the_kernels_do_not_apply(flash, monkey
         assert isinstance(va.flash_unavailable_reason(), str)
 
 
+# ------------------------------------------- the fused QKV split / RoPE / flash attention
+@pytest.fixture
+def fused(flash, monkeypatch):
+    """vision_attention with the fake flash kernels and, for the Triton pack / unpack kernels,
+    their torch references; yields (module, flash calls, launches, vision_pack)."""
+    pytest.importorskip("triton")
+    from primus.backends.megatron.core.extensions._triton import vision_pack as vp
+
+    va, calls = flash
+    launches = []
+
+    def counted(name, fn):
+        def run(*args):
+            launches.append(name)
+            return fn(*args)
+
+        return run
+
+    monkeypatch.setattr(
+        va,
+        "_FUSED_KERNELS",
+        (
+            counted("pack", vp.reference_pack_qkv),
+            counted("unpack", vp.reference_unpack_out),
+            counted("pack_grad", vp.reference_pack_grad),
+            counted("unpack_grad", vp.reference_unpack_qkv_grad),
+        ),
+    )
+    yield va, calls, launches, vp
+
+
+def test_the_pack_reference_is_megatrons_split_and_rope(fused):
+    """pack_qkv: Megatron's per-head q | k | v split and its rotate-half RoPE of q and k, rounded
+    to bf16, in the rows the plan asks for; the spare head dims carry the padded keys' mask."""
+    from megatron.core.models.common.embeddings.rope_utils import (
+        _apply_rotary_pos_emb_bshd,
+    )
+
+    _, _, _, vp = fused
+    torch.manual_seed(0)
+    tokens, nh, hd, kd = 10, 2, 8, 64
+    x = torch.randn(tokens, nh * 3 * hd)
+    freqs = torch.randn(tokens, 1, 1, hd)  # any angles: the two halves need not be equal
+    cos, sin = torch.cos(freqs.view(tokens, hd)), torch.sin(freqs.view(tokens, hd))
+    rows = torch.tensor([3, 4, 10, 0, 1, 2, 10, 10, 5, 6, 7, 8, 9, -1], dtype=torch.int32)
+    qkv = vp.reference_pack_qkv(x, cos, sin, rows, nh, hd, kd, -30000.0)
+    assert qkv.shape == (3, 14, nh, kd) and qkv.dtype == torch.bfloat16
+    q, k, v = torch.split(x.view(tokens, 1, nh, 3 * hd), [hd, hd, hd], dim=3)
+    q, k = (_apply_rotary_pos_emb_bshd(t, freqs) for t in (q, k))
+    real = (rows >= 0) & (rows < tokens)
+    token = rows[real].long()
+    for got, want in zip(qkv, (q, k, v)):
+        torch.testing.assert_close(got[real][:, :, :hd], want[token, 0].to(torch.bfloat16))
+        assert not got[~real][:, :, :hd].any()  # a pad row is zero in the real dims
+    # the first spare dim: 1.0 in every query, the pad key in the pad rows' keys; zero elsewhere
+    pad_key = torch.tensor(-30000.0).to(torch.bfloat16)
+    assert (qkv[0][:, :, hd] == 1).all() and not qkv[0][:, :, hd + 1 :].any()
+    assert (qkv[1][~real][:, :, hd] == pad_key).all() and not qkv[1][real][:, :, hd:].any()
+    assert not qkv[1][:, :, hd + 1 :].any() and not qkv[2][:, :, hd:].any()
+
+
+def test_the_unpack_references_are_the_transposes_of_the_packs(fused):
+    """The backward launches: unpack_qkv_grad is the transpose of pack_qkv and pack_grad that of
+    unpack_out. Exact here: tables of 0 / +-1 and small integers leave nothing to round."""
+    _, _, _, vp = fused
+    g = torch.Generator().manual_seed(0)
+    tokens, nh, hd, kd = 12, 2, 8, 64
+    turn = torch.randint(0, 4, (tokens, hd), generator=g)
+    cos = torch.tensor([1.0, 0.0, -1.0, 0.0])[turn]
+    sin = torch.tensor([0.0, 1.0, 0.0, -1.0])[turn]
+    rows = torch.tensor([0, 1, 2, 3, 12, 12, 4, 5, 6, 7, 8, 9, 10, 11, 12, -5], dtype=torch.int32)
+
+    def ints(*shape):
+        return torch.randint(-8, 9, shape, generator=g).float()
+
+    x, d = ints(tokens, nh * 3 * hd), ints(3, rows.numel(), nh, kd).to(torch.bfloat16)
+    d[..., hd:] = 0  # the spare dims are not part of the map
+    qkv = vp.reference_pack_qkv(x, cos, sin, rows, nh, hd, kd, 0.0)
+    qkv[0][:, :, hd] = 0
+    dx = vp.reference_unpack_qkv_grad(d[0], d[1], d[2], cos, sin, rows, torch.empty_like(x), nh, hd)
+    assert (qkv.double() * d.double()).sum().item() == (x.double() * dx.double()).sum().item() != 0
+
+    grad, o = ints(tokens, nh * hd), ints(rows.numel(), nh, kd).to(torch.bfloat16)
+    packed = vp.reference_pack_grad(grad, rows, nh, hd, kd)
+    y = vp.reference_unpack_out(o, rows, torch.empty_like(grad), nh, hd)
+    assert (packed.double() * o.double()).sum().item() == (grad.double() * y.double()).sum().item() != 0
+    assert not packed[:, :, hd:].any() and not packed[rows == 12].any()
+    # the kernels' launchers check what the kernels trust before any launch
+    for bad in (x.double(), x[:, :-1], x.t()):
+        with pytest.raises(ValueError, match="vision_pack"):
+            vp.pack_qkv(bad, cos, sin, rows, nh, hd, kd, 0.0)
+    with pytest.raises(ValueError, match="rows"):
+        vp.pack_qkv(x, cos, sin, rows.long(), nh, hd, kd, 0.0)
+    with pytest.raises(ValueError, match="cos / sin"):
+        (
+            vp.pack_grad(grad, rows, nh, hd, kd)
+            if False
+            else vp.pack_qkv(x, cos[:, :4], sin, rows, nh, hd, kd, 0.0)
+        )
+    with pytest.raises(ValueError, match="bf16"):
+        vp.unpack_out(o.float(), rows, torch.empty_like(grad), nh, hd)
+
+
+def _vision_towers(**flags):
+    """Two small towers with the same weights: with the turbo attention only, and with ``flags``."""
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config import (
+        vision_config_from_text_config,
+    )
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model import (
+        MuseSparkVisionModel,
+    )
+
+    def build(**kw):
+        text = _text_config(
+            muse_spark_vision_fields=SMALL_FIELDS, muse_spark_vision_turbo_attention=True, **kw
+        )
+        return MuseSparkVisionModel(vision_config_from_text_config(text))
+
+    torch.manual_seed(0)
+    plain, tower = build(), build(**flags)
+    tower.load_state_dict(plain.state_dict())
+    return plain, tower
+
+
+def _tower_step(model, pixels, grid, probe):
+    """One forward + backward of a tower: (output, parameter gradients)."""
+    model.train()
+    model.zero_grad()
+    out = model(pixels, grid)
+    (out * probe.to(out.dtype)).sum().backward()
+    return out.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def test_the_vision_layers_run_the_fused_attention(_one_rank, fused):
+    """A tower with the fused attention against the same tower on Megatron's path (QKV split,
+    RoPE, then the flash packing in torch): the same features and gradients, in one pack and one
+    unpack launch per layer and direction."""
+    from megatron.core.transformer.attention import SelfAttention
+
+    va, calls, launches, _ = fused
+    plain, tower = _vision_towers(muse_spark_vision_fused_attention=True)
+    attention = tower.decoder.layers[0].self_attention
+    assert isinstance(attention, va.MuseSparkVisionSelfAttention) and attention._fused
+    assert type(plain.decoder.layers[0].self_attention) is SelfAttention
+    assert tower.state_dict().keys() == plain.state_dict().keys()
+    # 4 x 6 patches in 4 x 4 windows: a full and a half window (padded to 64 rows), one frame
+    grid = torch.tensor([[1, 4, 6]])
+    pixels = torch.randn(24, plain.patch_embed.in_features)
+    probe = torch.randn(6, 256)  # a linear loss: the sum of squares after ln_post does not move
+    want, want_grads = _tower_step(plain, pixels, grid, probe)
+    calls.clear()
+    got, got_grads = _tower_step(tower, pixels, grid, probe)
+    assert launches == ["pack", "unpack"] * 3 + ["pack_grad", "unpack_grad"] * 3
+    assert calls == [(2, 64, 4, 64), (1, 64, 4, 64), (2, 64, 4, 64)]
+    # an fp32 tower rounds the same rotated q / k / v to bf16 on both paths
+    assert ((got - want).norm() / want.norm()).item() < 1e-5
+    assert got_grads.keys() == want_grads.keys()
+    for name, ref in want_grads.items():
+        assert ((got_grads[name] - ref).norm() / ref.norm().clamp_min(1e-12)).item() < 1e-4, name
+    # two images of different sizes: more segments, two calls in the window layers
+    grid = torch.tensor([[1, 4, 6], [1, 8, 8]])
+    pixels = torch.randn(24 + 64, plain.patch_embed.in_features)
+    probe = torch.randn(6 + 16, 256)
+    want, want_grads = _tower_step(plain, pixels, grid, probe)
+    launches.clear()
+    got, got_grads = _tower_step(tower, pixels, grid, probe)
+    assert launches.count("pack") == 3 and launches.count("unpack") == launches.count("unpack_grad")
+    assert ((got - want).norm() / want.norm()).item() < 1e-5
+    for name, ref in want_grads.items():
+        assert ((got_grads[name] - ref).norm() / ref.norm().clamp_min(1e-12)).item() < 1e-4, name
+    # a bf16 tower: the rotation is fp32 math rounded once, Megatron's rounds every step
+    plain.bfloat16(), tower.bfloat16()
+    want, want_grads = _tower_step(plain, pixels.bfloat16(), grid, probe)
+    got, got_grads = _tower_step(tower, pixels.bfloat16(), grid, probe)
+    assert got.dtype == torch.bfloat16
+    assert ((got.float() - want.float()).norm() / want.float().norm()).item() < 0.1
+    worst = max(
+        ((got_grads[n].float() - g.float()).norm() / g.float().norm().clamp_min(1e-6)).item()
+        for n, g in want_grads.items()
+    )
+    assert worst < 0.5
+
+
+def test_the_fused_attention_falls_back_to_megatrons_forward(_one_rank, fused, monkeypatch):
+    va, calls, launches, _ = fused
+    plain, tower = _vision_towers(muse_spark_vision_fused_attention=True)
+    grid = torch.tensor([[1, 4, 6]])
+    pixels = torch.randn(24, plain.patch_embed.in_features)
+    probe = torch.randn(6, 256)
+
+    def same_as_megatron():
+        # the tower without the flag, under the same conditions
+        want, want_grads = _tower_step(plain, pixels, grid, probe)
+        launches.clear()
+        got, got_grads = _tower_step(tower, pixels, grid, probe)
+        assert launches == []
+        assert ((got - want).norm() / want.norm()).item() < 1e-6
+        for name, ref in want_grads.items():
+            assert ((got_grads[name] - ref).norm() / ref.norm().clamp_min(1e-12)).item() < 1e-6, name
+
+    # no Triton kernels: the reason is kept and the layers run Megatron's forward
+    with monkeypatch.context() as m:
+        m.setattr(va, "_FUSED_KERNELS", "ImportError: no triton")
+        assert va.fused_unavailable_reason() == "ImportError: no triton"
+        same_as_megatron()
+    # tensors that are not where the kernels run (the flash kernels do not apply either)
+    with monkeypatch.context() as m:
+        m.setattr(va, "_FLASH_DEVICE", "cuda")
+        calls.clear()
+        same_as_megatron()
+        assert calls == []
+    # the flag needs the turbo attention; without the flag the module is Megatron's own
+    from megatron.core.transformer.attention import SelfAttention
+
+    _, off = _vision_towers()
+    assert type(off.decoder.layers[0].self_attention) is SelfAttention
+    attention = tower.decoder.layers[0].self_attention
+    params = va.MuseSparkVisionPackedSeqParams(qkv_format="sbhd", frame_bounds=[0, 24], window_bounds=[0, 24])
+    hidden, freqs = torch.randn(24, 1, 64), torch.randn(24, 1, 1, 16)
+    assert attention._fused_plan(hidden, freqs, params) is not None
+    # calls the tower does not make
+    assert attention._fused_plan(hidden.repeat(1, 2, 1), freqs, params) is None  # two sequences
+    assert attention._fused_plan(hidden, None, params) is None  # no RoPE
+    assert attention._fused_plan(hidden, (freqs, freqs), params) is None
+    assert attention._fused_plan(hidden, freqs[:20], params) is None
+    assert attention._fused_plan(hidden, freqs.expand(24, 1, 4, 16), params) is None
+    assert attention._fused_plan(hidden.double(), freqs, params) is None
+    assert attention._fused_plan(hidden, freqs, None) is None
+    short = va.MuseSparkVisionPackedSeqParams(qkv_format="sbhd", frame_bounds=[0, 20], window_bounds=[0, 20])
+    assert attention._fused_plan(hidden, freqs, short) is None
+    none = va.MuseSparkVisionPackedSeqParams(qkv_format="sbhd")
+    assert attention._fused_plan(hidden, freqs, none) is None
+    # the tables are formed once per angles tensor
+    cos, sin = params.rope_tables(freqs)
+    assert params.rope_tables(freqs)[0] is cos and cos.shape == (24, 16) and cos.dtype == torch.float32
+    torch.testing.assert_close(sin, torch.sin(freqs.view(24, 16)))
+    assert params.rope_tables(freqs.clone())[0] is not cos
+
+
+def test_the_fused_attention_releases_its_buffers_with_the_graph(fused):
+    va, _, _, _ = fused
+    torch.manual_seed(0)
+    tokens, nh, hd = 40, 2, 8
+    plan = va._flash_plan((0, 24, 40), nh, 64, torch.device("cpu"))
+    assert plan.rows.dtype == torch.int32 and plan.rows.shape == (128,) and len(plan.call_rows) == 1
+    assert plan.rows[:25].tolist() == list(range(24)) + [40] and plan.rows[64:81].tolist() == list(
+        range(24, 40)
+    ) + [40]
+    mixed = torch.randn(tokens, nh * 3 * hd, requires_grad=True)
+    freqs = torch.randn(tokens, hd)
+    args = (torch.cos(freqs), torch.sin(freqs), plan, 0.5, (nh, hd, 64), va._FLASH_BACKEND, va._FUSED_KERNELS)
+    out = va._FusedSegmentAttention.apply(mixed, *args)
+    assert out.shape == (tokens, nh * hd) and out.dtype == torch.float32
+    seed = torch.ones_like(out)
+    (first,) = torch.autograd.grad(out, mixed, seed, retain_graph=True)
+    (again,) = torch.autograd.grad(out, mixed, seed)
+    torch.testing.assert_close(first, again)
+    with pytest.raises(RuntimeError, match="second time"):
+        torch.autograd.grad(out, mixed, seed)
+    # the gradient is the one of the same math under autograd (q / k / v rounded to bf16 by the pack)
+    x = mixed.detach().view(tokens, nh, 3, hd)
+    q, k, v = (x[:, :, i].reshape(tokens, 1, nh, hd).requires_grad_() for i in range(3))
+    from megatron.core.models.common.embeddings.rope_utils import (
+        _apply_rotary_pos_emb_bshd,
+    )
+
+    angles = freqs.view(tokens, 1, 1, hd)
+    ref = va.segment_attention(
+        _apply_rotary_pos_emb_bshd(q, angles), _apply_rotary_pos_emb_bshd(k, angles), v, [0, 24, 40], 0.5
+    )
+    assert ((out.detach() - ref.view(tokens, -1)).norm() / ref.norm()).item() < 2e-2
+    dq, dk, dv = torch.autograd.grad(ref, (q, k, v), seed.view(tokens, 1, -1))
+    want = torch.stack((dq, dk, dv), dim=3).reshape(tokens, -1)
+    assert ((first - want).norm() / want.norm()).item() < 5e-2
+
+
 # ---------------------------------------------------------------- the linears' bf16x3 GEMM
 def _fake_bf16x3_kernels(gemms, splits):
     """Stand-ins for the kernels of vision_linear on the CPU, with their contract: the hipBLASLt

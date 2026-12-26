@@ -26,24 +26,35 @@ flash-attention kernels (FlyDSL, bf16 operands on the matrix cores with fp32 acc
 instead: see :func:`_flash_plan` for how the segments become the kernels' batches. The kernels
 take and return bf16, so an fp32 tower's queries, keys, values and attention output are rounded
 to bf16 there (its weights, residual stream and norms stay fp32).
+
+:class:`MuseSparkVisionSelfAttention` (``muse_spark_vision_fused_attention``) is Megatron's
+``SelfAttention`` with everything between its two linears as one operation where that applies:
+the QKV split, the RoPE, the packing for the flash kernels, the kernels and the unpacking
+(:class:`_FusedSegmentAttention`). With the attention on the flash kernels the tower's step is
+bound by the host's launch rate, and this part of a layer was about thirty launches per
+direction; it becomes three.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.attention import SelfAttention
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule
 
 __all__ = [
     "MuseSparkVisionPackedSeqParams",
     "MuseSparkVisionCoreAttention",
+    "MuseSparkVisionSelfAttention",
     "segment_attention",
     "segment_bounds",
     "flash_unavailable_reason",
+    "fused_unavailable_reason",
 ]
 
 logger = logging.getLogger(__name__)
@@ -60,6 +71,17 @@ class MuseSparkVisionPackedSeqParams(PackedSeqParams):
 
     frame_bounds: Optional[list] = None
     window_bounds: Optional[list] = None
+    # (angles, cos, sin) of the last rope_tables call: every layer of a forward shares them
+    _rope: Optional[tuple] = field(default=None, repr=False, compare=False)
+
+    def rope_tables(self, freqs):
+        """``cos`` / ``sin`` of the RoPE angles ``freqs`` (``[s, ..., head_dim]``, one row per
+        token) as contiguous fp32 ``[s, head_dim]``, computed once per ``freqs`` tensor."""
+        kept = self._rope
+        if kept is None or kept[0] is not freqs:
+            angles = freqs.reshape(freqs.shape[0], freqs.shape[-1]).float()
+            kept = self._rope = (freqs, torch.cos(angles).contiguous(), torch.sin(angles).contiguous())
+        return kept[1], kept[2]
 
     def __post_init__(self):
         parent = getattr(super(), "__post_init__", None)
@@ -307,6 +329,10 @@ class _FlashPlan(NamedTuple):
     # [tokens] int64: each token's row among the calls' rows (in call order); None: they are the tokens
     out_rows: Optional[torch.Tensor]
     pad_row: bool  # a call pads: q / k / v get one more row, the pad row
+    # the calls' rows one after the other, [rows] int32: each row's token, the token count for
+    # padding (what the fused path's pack / unpack kernels read), and each call's part of it
+    rows: torch.Tensor
+    call_rows: tuple
 
 
 @lru_cache(maxsize=64)
@@ -321,8 +347,9 @@ def _flash_plan(bounds: tuple, heads: int, kernel_dim: int, device):
     to the longest, when that costs less than another call (``_FLASH_CALL_OVERHEAD``): the
     partition of the sorted lengths into runs that minimises calls * overhead + rows * length.
     A call whose segments are full and adjacent reads the sequence in place; any other call
-    gathers its rows (``rows``), and ``out_rows`` gathers the tokens back. Cached per
-    ``(bounds, heads, kernel_dim, device)``: every layer of a forward reads the same bounds."""
+    gathers its rows (``rows``), and ``out_rows`` gathers the tokens back. Every token is one
+    row of one call (checked here). Cached per ``(bounds, heads, kernel_dim, device)``: every
+    layer of a forward reads the same bounds."""
     step = _FLASH_SEQ_MULTIPLE
     total = bounds[-1]
     segments = [(a, e - a) for a, e in zip(bounds[:-1], bounds[1:]) if e > a]
@@ -354,7 +381,7 @@ def _flash_plan(bounds: tuple, heads: int, kernel_dim: int, device):
     for start, n in segments:
         groups.setdefault(call_length[padded(n)], []).append((start, n))
     max_rows = _FLASH_MAX_BYTES // (2 * kernel_dim * heads)
-    calls, placed, base = [], [], 0
+    calls, placed, base, all_rows = [], [], 0, []
     for length in sorted(groups):
         most = max_rows // length
         if most == 0:
@@ -365,13 +392,12 @@ def _flash_plan(bounds: tuple, heads: int, kernel_dim: int, device):
             in_place = all(n == length for _, n in chunk) and all(
                 b[0] == a[0] + length for a, b in zip(chunk, chunk[1:])
             )
-            rows = None
-            if not in_place:
-                rows = torch.full((len(chunk), length), total, dtype=torch.int64)
-                for i, (start, n) in enumerate(chunk):
-                    rows[i, :n] = torch.arange(start, start + n)
-                rows = rows.reshape(-1).to(device)
-            calls.append(_FlashCall(len(chunk), length, chunk[0][0], rows))
+            rows = torch.full((len(chunk), length), total, dtype=torch.int64)
+            for i, (start, n) in enumerate(chunk):
+                rows[i, :n] = torch.arange(start, start + n)
+            rows = rows.reshape(-1)
+            all_rows.append(rows)
+            calls.append(_FlashCall(len(chunk), length, chunk[0][0], None if in_place else rows.to(device)))
             placed.extend((start, n, base + i * length) for i, (start, n) in enumerate(chunk))
             base += len(chunk) * length
     if len(calls) == 1 and calls[0].rows is None:
@@ -381,7 +407,19 @@ def _flash_plan(bounds: tuple, heads: int, kernel_dim: int, device):
         for start, n, row in placed:
             out_rows[start : start + n] = torch.arange(row, row + n)
         out_rows = out_rows.to(device)
-    return _FlashPlan(tuple(calls), out_rows, any(c.rows is not None for c in calls))
+    rows = torch.cat(all_rows)
+    if total >= 2**31 or not torch.equal(
+        torch.bincount(rows[rows < total], minlength=total), torch.ones(total, dtype=torch.int64)
+    ):
+        raise RuntimeError(
+            f"vision attention: the flash plan of {len(segments)} segments does not cover every token once"
+        )
+    rows = rows.to(torch.int32).to(device)
+    call_rows, base = [], 0
+    for call in calls:
+        call_rows.append(rows[base : base + call.count * call.length])
+        base += call.count * call.length
+    return _FlashPlan(tuple(calls), out_rows, any(c.rows is not None for c in calls), rows, tuple(call_rows))
 
 
 def _flash_tokens(parts, plan, head_dim, dtype):
@@ -487,6 +525,111 @@ def _flash_segment_attention(query, key, value, bounds, scale):
     return out.view(s, b, nh * hd)
 
 
+# ---------------------------------------------------------------------------
+# The QKV split, the RoPE and the flash attention as one operation (``fused``)
+# ---------------------------------------------------------------------------
+
+# The pack / unpack kernels once resolved: (pack_qkv, unpack_out, pack_grad, unpack_qkv_grad) of
+# ``extensions/_triton/vision_pack``, or why they cannot run (a str).
+_FUSED_KERNELS = None
+
+
+def _resolve_fused_kernels():
+    try:
+        from primus.backends.megatron.core.extensions._triton import vision_pack
+
+        return (
+            vision_pack.pack_qkv,
+            vision_pack.unpack_out,
+            vision_pack.pack_grad,
+            vision_pack.unpack_qkv_grad,
+        )
+    except Exception as exc:  # noqa: BLE001 -- no Triton, or one that cannot build these kernels
+        return f"{type(exc).__name__}: {exc}"
+
+
+def fused_unavailable_reason() -> Optional[str]:
+    """None when the fused attention block can run here (the flash kernels and the Triton pack /
+    unpack kernels around them), else why not. Resolved once per process; logged once."""
+    reason = flash_unavailable_reason()
+    if reason is not None:
+        return reason
+    global _FUSED_KERNELS
+    if _FUSED_KERNELS is None:
+        _FUSED_KERNELS = _resolve_fused_kernels()
+        if isinstance(_FUSED_KERNELS, str):
+            logger.warning(
+                "Muse Spark vision attention: the fused QKV split / RoPE / flash attention is not "
+                f"used ({_FUSED_KERNELS}); the layers run Megatron's SelfAttention path"
+            )
+    return _FUSED_KERNELS if isinstance(_FUSED_KERNELS, str) else None
+
+
+def _call_operands(block, plan, index, row, nh, kd):
+    """Call ``index`` of ``plan`` in the row block ``block`` (``[..., rows, heads, kernel_dim]``,
+    its rows starting at ``row``) as the kernels' ``[..., count, length, heads, kernel_dim]``."""
+    call = plan.calls[index]
+    n = call.count * call.length
+    lead = block.shape[:-3]
+    if len(plan.calls) > 1:
+        block = block[..., row : row + n, :, :]
+    return block.view(*lead, call.count, call.length, nh, kd), n
+
+
+class _FusedSegmentAttention(torch.autograd.Function):
+    """The QKV linear's output ``[tokens, heads * 3 * head_dim]`` (per head ``q | k | v``; fp32 or
+    bf16) to the segment attention's output ``[tokens, heads * head_dim]`` in the same dtype.
+
+    Forward: one pack launch (the split, the rotate-half RoPE of q and k by the fp32 ``cos`` /
+    ``sin`` tables ``[tokens, head_dim]``, the rounding to bf16, the head dim and the segments
+    padded as :func:`_flash_plan` lays the rows out, the padded keys' mask), then per call the
+    forward kernel and one unpack launch that writes the call's real rows to their tokens.
+    Backward: the output gradient packed the same way, per call the backward kernels and one
+    launch that writes dq / dk / dv back through the transpose of the rotation. It is what
+    :class:`_SegmentFlashAttention` and Megatron's RoPE do in about thirty launches per direction.
+
+    The rotation is fp32 math rounded to bf16 once, where Megatron's rounds the tables and each
+    product to the tower's dtype: the same values for an fp32 tower, closer to the exact ones
+    for a bf16 tower."""
+
+    @staticmethod
+    def forward(ctx, mixed, cos, sin, plan, scale, sizes, backend, kernels):
+        nh, hd, kd = sizes
+        qkv = kernels[0](mixed, cos, sin, plan.rows, nh, hd, kd, _FLASH_PAD_KEY)
+        out = torch.empty((mixed.shape[0], nh * hd), dtype=mixed.dtype, device=mixed.device)
+        saved, row = [cos, sin, qkv], 0
+        for i in range(len(plan.calls)):
+            part, n = _call_operands(qkv, plan, i, row, nh, kd)
+            o, lse = backend[0](part[0], part[1], part[2], scale, False, -1)
+            kernels[1](o, plan.call_rows[i], out, nh, hd)
+            saved += (o, lse)
+            row += n
+        # saved tensors, not attributes of ctx: a backward without retain_graph releases them
+        ctx.save_for_backward(*saved)
+        ctx.plan, ctx.scale, ctx.sizes, ctx.backend, ctx.kernels = plan, scale, sizes, backend, kernels
+        ctx.dtype = mixed.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        plan, (nh, hd, kd) = ctx.plan, ctx.sizes
+        saved = ctx.saved_tensors
+        cos, sin, qkv = saved[:3]
+        if dout.dtype != ctx.dtype:
+            dout = dout.to(ctx.dtype)
+        d = ctx.kernels[2](dout.contiguous(), plan.rows, nh, hd, kd)
+        dx = torch.empty((cos.shape[0], nh * 3 * hd), dtype=ctx.dtype, device=d.device)
+        row = 0
+        for i in range(len(plan.calls)):
+            part, n = _call_operands(qkv, plan, i, row, nh, kd)
+            dc, _ = _call_operands(d, plan, i, row, nh, kd)
+            o, lse = saved[3 + 2 * i], saved[4 + 2 * i]
+            dq, dk, dv = ctx.backend[1](dc, part[0], part[1], part[2], o, lse, ctx.scale, False, False, -1)
+            ctx.kernels[3](dq, dk, dv, cos, sin, plan.call_rows[i], dx, nh, hd)
+            row += n
+        return dx, None, None, None, None, None, None, None
+
+
 class MuseSparkVisionCoreAttention(MegatronModule):
     """``core_attention`` of the vision layers (see the module docstring). Built by
     Megatron's ``SelfAttention`` (its QKV / output projections, RoPE, TP and selective
@@ -557,3 +700,146 @@ class MuseSparkVisionCoreAttention(MegatronModule):
         return segment_attention(
             query, key, value, cu, self.scale, checked=True, batch_equal=self.batch_equal, flash=self.flash
         )
+
+
+class MuseSparkVisionSelfAttention(SelfAttention):
+    """Megatron's ``SelfAttention`` of the vision layers with everything between its QKV and
+    output linears as one operation (:class:`_FusedSegmentAttention`) where that applies
+    (``vision_fused_attention``, ``muse_spark_vision_fused_attention``); anywhere else, and for
+    every argument combination the tower does not use, it is Megatron's forward unchanged.
+
+    It applies to the tower's own call: one sequence (``[s, 1, hidden]``, fp32 or bf16) on a
+    gfx1250 GPU with Primus-Turbo's flash kernels and Triton, the layer's segments in
+    :class:`MuseSparkVisionPackedSeqParams`, rotate-half RoPE angles ``[s, 1, 1, head_dim]``,
+    as many key / value heads as query heads on this rank, no QK norm, output gate, inference
+    context, cross attention, attention checkpointing or activation offloading."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        cfg, core = self.config, self.core_attention
+
+        def absent(module):
+            return module is None or isinstance(module, IdentityOp)
+
+        # what the layer's construction decides; the arguments of each call are checked in forward
+        self._fused = bool(
+            getattr(cfg, "vision_fused_attention", False)
+            and isinstance(core, MuseSparkVisionCoreAttention)
+            and core.flash
+            and self.attention_type == "self"
+            and absent(self.q_layernorm)
+            and absent(self.k_layernorm)
+            and self.num_query_groups_per_partition == self.num_attention_heads_per_partition
+            and cfg.num_query_groups >= self.world_size
+            and self._yarn_concentration_factor == 1.0
+            and not (
+                cfg.test_mode
+                or cfg.attention_output_gate
+                or cfg.flash_decode
+                or cfg.no_rope_freq
+                or cfg.rotary_interleaved
+                or self.checkpoint_core_attention
+                or self.offload_qkv_linear
+                or self.offload_core_attention
+                or self.offload_attn_proj
+            )
+        )
+
+    def _fused_plan(self, hidden_states, rotary_pos_emb, packed_seq_params):
+        """``(plan, cos, sin, kernel_dim)`` when this call runs fused, else None."""
+        if (
+            not torch.is_tensor(rotary_pos_emb)
+            or not isinstance(packed_seq_params, MuseSparkVisionPackedSeqParams)
+            or packed_seq_params.qkv_format != "sbhd"
+            or hidden_states.dim() != 3
+            or hidden_states.shape[1] != 1
+            or hidden_states.shape[0] == 0
+            or hidden_states.dtype not in (torch.float32, torch.bfloat16)
+            or hidden_states.device.type != _FLASH_DEVICE
+        ):
+            return None
+        s, hd = hidden_states.shape[0], self.hidden_size_per_attention_head
+        if (
+            rotary_pos_emb.shape[0] != s
+            or rotary_pos_emb.shape[-1] != hd
+            or rotary_pos_emb.numel() != s * hd
+            or rotary_pos_emb.device != hidden_states.device
+            or hd % 2
+        ):
+            return None
+        core = self.core_attention
+        bounds = packed_seq_params.window_bounds if core.window else packed_seq_params.frame_bounds
+        kernel_dim = _flash_head_dim(hd)
+        if bounds is None or bounds[-1] != s or kernel_dim is None or fused_unavailable_reason() is not None:
+            return None
+        plan = _flash_plan(
+            tuple(bounds), self.num_attention_heads_per_partition, kernel_dim, hidden_states.device
+        )
+        if plan is None:
+            return None
+        cos, sin = packed_seq_params.rope_tables(rotary_pos_emb)
+        return plan, cos, sin, kernel_dim
+
+    def forward(
+        self,
+        hidden_states,
+        attention_mask,
+        key_value_states=None,
+        inference_context=None,
+        rotary_pos_emb=None,
+        rotary_pos_cos=None,
+        rotary_pos_sin=None,
+        rotary_pos_cos_sin=None,
+        attention_bias=None,
+        packed_seq_params=None,
+        sequence_len_offset=None,
+        *,
+        inference_params=None,
+    ):
+        fused = None
+        if (
+            self._fused
+            and key_value_states is None
+            and inference_context is None
+            and inference_params is None
+            and rotary_pos_cos is None
+            and rotary_pos_sin is None
+            and rotary_pos_cos_sin is None
+            and attention_bias is None
+        ):
+            fused = self._fused_plan(hidden_states, rotary_pos_emb, packed_seq_params)
+        if fused is None:
+            return super().forward(
+                hidden_states,
+                attention_mask,
+                key_value_states=key_value_states,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                inference_params=inference_params,
+            )
+        plan, cos, sin, kernel_dim = fused
+        nh, hd = self.num_attention_heads_per_partition, self.hidden_size_per_attention_head
+        mixed, _ = self.linear_qkv(hidden_states)
+        s = mixed.shape[0]
+        if mixed.dim() != 3 or mixed.shape[1] != 1 or mixed.shape[2] != nh * 3 * hd:
+            raise ValueError(
+                f"vision attention: the QKV linear gave {tuple(mixed.shape)}, expected ({s}, 1, {nh * 3 * hd})"
+            )
+        mixed = mixed.reshape(s, nh * 3 * hd)
+        out = _FusedSegmentAttention.apply(
+            mixed if mixed.is_contiguous() else mixed.contiguous(),
+            cos,
+            sin,
+            plan,
+            float(self.core_attention.scale),
+            (nh, hd, kernel_dim),
+            _FLASH_BACKEND,
+            _FUSED_KERNELS,
+        )
+        return self.linear_proj(out.view(s, 1, nh * hd))

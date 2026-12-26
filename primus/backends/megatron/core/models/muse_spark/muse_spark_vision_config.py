@@ -108,6 +108,10 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     """The attention segments run on Primus-Turbo's gfx1250 flash-attention kernels where they
     apply (``muse_spark_vision_turbo_attention``; ``vision_attention._flash_plan``), else as
     without it."""
+    vision_fused_attention: bool = False
+    """With ``vision_turbo_attention``: the QKV split, the RoPE, the packing for the flash
+    kernels and the unpacking run as one operation between the layer's two attention linears
+    (``muse_spark_vision_fused_attention``; ``vision_attention.MuseSparkVisionSelfAttention``)."""
     vision_bf16x3_gemm: bool = False
     """The layers' linears are ``vision_linear``'s: an fp32 GEMM runs as three bf16 GEMMs with
     fp32 accumulation where that applies (``muse_spark_vision_bf16x3_gemm``; the ``local``
@@ -190,6 +194,7 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
     kw["perception_norm_fused"] = config_flag(text_config, "muse_spark_fused_attn_norm", True)
     kw["vision_batch_segments"] = config_flag(text_config, "muse_spark_vision_batch_segments", True)
     kw["vision_turbo_attention"] = config_flag(text_config, "muse_spark_vision_turbo_attention", False)
+    kw["vision_fused_attention"] = config_flag(text_config, "muse_spark_vision_fused_attention", False)
     kw["vision_bf16x3_gemm"] = config_flag(text_config, "muse_spark_vision_bf16x3_gemm", False)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:

@@ -68,6 +68,9 @@ modules:
       # the tower's attention on Primus-Turbo's FlyDSL flash-attention kernels (bf16 operands,
       # fp32 accumulation; head dim 96 padded to 128, windows / frames padded to 64 rows)
       muse_spark_vision_turbo_attention: ${PRIMUS_VISION_TURBO_ATTENTION:true}
+      # with it: the QKV split, the RoPE and the packing for those kernels as one Triton launch
+      # (the tower's step is bound by the host's launch rate once its attention is fast)
+      muse_spark_vision_fused_attention: ${PRIMUS_VISION_FUSED_ATTENTION:true}
       # the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (16 significant
       # bits of both operands; no effect on a bf16 tower)
       muse_spark_vision_bf16x3_gemm: ${PRIMUS_VISION_BF16X3_GEMM:true}

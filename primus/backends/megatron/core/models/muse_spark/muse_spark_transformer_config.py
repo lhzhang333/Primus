@@ -228,6 +228,16 @@ class MuseSparkTransformerConfig(TransformerConfig):
     output to bf16 there; its weights, residual stream and norms stay fp32. Where the kernels
     do not apply (another GPU, no Primus-Turbo, CPU) the attention runs as without the flag."""
 
+    muse_spark_vision_fused_attention: bool = False
+    """With ``muse_spark_vision_turbo_attention``: everything between the vision attention's QKV
+    and output linears is one operation: one Triton launch for the QKV split, the RoPE (fp32
+    math, rounded to bf16 once) and the packing for the flash kernels, the kernels, and one
+    launch for the unpacking; the backward likewise. Megatron's path and the packing in torch
+    are about thirty launches per layer and direction, and with the attention on the flash
+    kernels the tower's step is bound by the host's launch rate. Where it does not apply (the
+    flash kernels or Triton missing, a call the tower does not make) the layer runs Megatron's
+    ``SelfAttention`` forward."""
+
     muse_spark_vision_bf16x3_gemm: bool = False
     """The fp32 vision tower's linear layers (``muse_spark_vision_fp32``) run on bf16 matrix
     cores: each fp32 GEMM of a layer's QKV / output projections and MLP, forward and backward,
@@ -275,6 +285,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision_fp32",
             "muse_spark_vision_batch_segments",
             "muse_spark_vision_turbo_attention",
+            "muse_spark_vision_fused_attention",
             "muse_spark_vision_bf16x3_gemm",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
