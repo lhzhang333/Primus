@@ -22,6 +22,8 @@ They follow HF ``transformers.vision_utils`` as ``MuseSparkVisionModel`` calls t
 * :func:`vision_pixel_shuffle_index`: the gather that groups each 2x2 block of patches.
 
 An empty ``grid_thw`` (shape ``(0, 3)``: no image) gives empty index tensors.
+
+:func:`host_to_device` moves such a tensor to the activations' device without waiting for the GPU.
 """
 
 import torch
@@ -35,7 +37,21 @@ __all__ = [
     "vision_pixel_shuffle_index",
     "pixel_shuffle",
     "check_vision_grid",
+    "host_to_device",
 ]
+
+
+def host_to_device(tensor: torch.Tensor, device) -> torch.Tensor:
+    """``tensor`` (built on the host) on ``device``. To a GPU the copy is queued behind the kernels
+    already launched instead of waited for: ``.to()`` from pageable memory returns only when the
+    stream has drained -- every kernel the host has launched so far, e.g. the previous step's
+    optimizer, or the tower's layers before the pixel shuffle -- and the host launches nothing
+    meanwhile. The tensor is pinned and copied with ``non_blocking=True``; PyTorch's pinned
+    allocator keeps the block until the copy has run. Same values either way."""
+    device = torch.device(device)
+    if device.type != "cuda" or tensor.device.type != "cpu" or tensor.numel() == 0:
+        return tensor.to(device)
+    return tensor.pin_memory().to(device, non_blocking=True)
 
 
 def _cat_long(parts, device):
@@ -182,7 +198,7 @@ def pixel_shuffle(
         raise ValueError(
             f"pixel_shuffle: {hidden_states.shape[0]} rows, but image_grid_thw describes {patches} patches"
         )
-    index = vision_pixel_shuffle_index(grid_thw, merge, checked=True).to(hidden_states.device)
+    index = host_to_device(vision_pixel_shuffle_index(grid_thw, merge, checked=True), hidden_states.device)
     hidden_states = hidden_states[index]
     f = merge * merge
     return hidden_states.view(-1, f, dim).permute(0, 2, 1).reshape(-1, dim * f)

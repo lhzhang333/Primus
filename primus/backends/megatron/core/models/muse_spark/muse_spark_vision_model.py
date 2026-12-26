@@ -60,6 +60,7 @@ from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config im
 )
 from primus.backends.megatron.core.models.muse_spark.vision_grid import (
     check_vision_grid,
+    host_to_device,
     pixel_shuffle,
     vision_cu_seqlens,
     vision_interpolation_indices_and_weights,
@@ -253,28 +254,30 @@ class MuseSparkVisionModel(MegatronModule):
             )
         x = self.patch_embed(pixel_values.to(self.patch_embed.weight.dtype))
         # the table is read at (w, h): HF passes the grid as (t, w, h); the taps are built on
-        # the CPU (no device sync) and moved once
+        # the CPU (no device sync) and moved once, without waiting for the GPU (host_to_device)
         idx, weights = vision_interpolation_indices_and_weights(
             grid_cpu[:, [0, 2, 1]], self.config.pos_emb_size, checked=True
         )
-        pos = (self.position_embeddings(idx.to(x.device)) * weights.to(x.device)[:, :, None]).sum(1)
+        idx, weights = host_to_device(idx, x.device), host_to_device(weights, x.device)
+        pos = (self.position_embeddings(idx) * weights[:, :, None]).sum(1)
         return x + pos.to(x.dtype)
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         cfg = self.config
         # the index tensors are built on the CPU (grid_thw may be on either device, e.g. the
-        # HF processor's CPU grid with GPU pixels) and moved to the activations' device
+        # HF processor's CPU grid with GPU pixels) and moved to the activations' device with
+        # copies that are queued, not waited for (host_to_device)
         grid_cpu = _cpu_grid(grid_thw)
         check_vision_grid(grid_cpu, cfg.merge_size)  # once; the helpers below take checked=True
         hidden = self.ln_pre(self.embed(pixel_values, grid_cpu))
         # window side in patches = position-table side (HF MuseSparkVisionModel.__init__:
         # self.window_size = config.pos_emb_height * config.patch_size; // patch_size in HF)
         window_index_cpu, cu_window = vision_window_index(grid_cpu, int(cfg.pos_emb_size), checked=True)
-        window_index = window_index_cpu.to(hidden.device)
+        window_index = host_to_device(window_index_cpu, hidden.device)
         hidden = hidden[window_index]
         # HF: positions flipped to (w, h) and offset by 1, then put in window order
-        position_ids = (vision_position_ids(grid_cpu, checked=True).flip(-1) + 1)[window_index_cpu].to(
-            hidden.device
+        position_ids = host_to_device(
+            (vision_position_ids(grid_cpu, checked=True).flip(-1) + 1)[window_index_cpu], hidden.device
         )
         rotary = vision_rotary_freqs(position_ids, cfg.kv_channels, cfg.vision_rope_theta)
         cu_cpu = vision_cu_seqlens(grid_cpu, checked=True)

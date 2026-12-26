@@ -23,6 +23,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # it, unpadded tokens/s/GPU, counts the samples' own tokens: compare that one, or the step times.
 # The LM head and the loss run on the answer tokens only (sft_supervised_rows_head;
 # PRIMUS_SFT_ROWS_HEAD=false runs the head on every position, the trainer's default).
+# The batch is copied to the GPU without waiting for it and the image merge reads the token ids on
+# the host (sft_nonblocking_batch): the next step's forward is launched while the optimizer runs.
+# PRIMUS_SFT_NONBLOCKING_BATCH=false gives the trainer's default, blocking copies.
 #
 # Memory: 403-412 GB of the 432 GB at 64 experts and MBS 1. MBS 2 needs PRIMUS_NUM_EXPERTS=32
 # (peak 350 GB) and takes 4-8% less time per sample there; PRIMUS_SFT_LENGTH_BUCKET then puts
@@ -94,6 +97,7 @@ modules:
       sft_image_qa_pad_multiple: ${PRIMUS_SFT_PAD_MULTIPLE:64}
       sft_image_qa_length_bucket: ${PRIMUS_SFT_LENGTH_BUCKET:0}
       sft_supervised_rows_head: ${PRIMUS_SFT_ROWS_HEAD:true}
+      sft_nonblocking_batch: ${PRIMUS_SFT_NONBLOCKING_BATCH:true}
       dataloader_type: single
       seq_length: ${PRIMUS_SEQ_LENGTH:2048}
       max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}

@@ -99,6 +99,13 @@ sft_image_qa_length_bucket: 0
 # vocabulary projection of the positions the loss mask drops. Not with sequence or context
 # parallelism or MTP (the head then runs on every position, as without the switch).
 sft_supervised_rows_head: false
+# The batch goes to the GPU with copies the host does not wait for (pinned memory, non_blocking), and
+# a model that reads the token ids on the host (Muse Spark: the image placeholders' checks and the
+# image merge) gets the data loader's copy instead of reading them back from the device. A blocking
+# copy or read-back returns only when the GPU has run every kernel launched so far -- the first copy
+# of a step waits for the previous step's optimizer -- and the host launches nothing meanwhile.
+# Same batch, loss and gradients.
+sft_nonblocking_batch: false
 # mock_data: true with image_qa: synthetic rows (sft/image_qa_dataset.py, MockImageQADataset)
 sft_mock_image_qa_rows: 4096
 # image_qa evaluation by generation (patches/image_qa_eval_patches.py): after every evaluation,

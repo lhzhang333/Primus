@@ -75,6 +75,19 @@ def test_pixel_shuffle_rejects_grid_not_multiple_of_merge():
         vg.pixel_shuffle(torch.randn(6, 3), torch.tensor([[1, 2, 3]]), 2)
 
 
+def test_host_to_device_keeps_the_values():
+    t = torch.arange(12).view(3, 4)
+    empty = torch.zeros((0,), dtype=torch.long)
+    assert torch.equal(vg.host_to_device(t, "cpu"), t)
+    assert vg.host_to_device(empty, torch.device("cpu")).shape == (0,)
+    if not torch.cuda.is_available():
+        return
+    out = vg.host_to_device(t, torch.device("cuda"))  # pinned, non-blocking
+    assert out.is_cuda and torch.equal(out.cpu(), t)
+    assert vg.host_to_device(empty, "cuda").is_cuda
+    assert vg.host_to_device(out, "cuda") is out  # already there
+
+
 def test_good_and_empty_grids_pass():
     assert vg.check_vision_grid(torch.tensor([[2, 4, 6]]), 2) == [(2, 4, 6)]
     assert vg.check_vision_grid(torch.zeros((0, 3), dtype=torch.long), 2) == []
