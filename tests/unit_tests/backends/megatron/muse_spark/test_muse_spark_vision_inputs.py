@@ -8,6 +8,8 @@
 multiples of the merge size), the ``pixel_values`` shape, and the checked path of
 ``segment_attention`` (empty bounds, key / value shapes)."""
 
+import collections
+import functools
 from types import SimpleNamespace
 
 import pytest
@@ -96,13 +98,16 @@ def test_good_and_empty_grids_pass():
 
 
 def _fake_tower(in_dim=24, hidden=8, merge=2):
-    """Just what ``embed`` / the start of ``forward`` read (no Megatron block)."""
+    """Just what ``embed`` / ``grid_plan`` / the start of ``forward`` read (no Megatron block)."""
     cfg = SimpleNamespace(pos_emb_size=4, merge_size=merge)
-    return SimpleNamespace(
+    tower = SimpleNamespace(
         config=cfg,
         patch_embed=torch.nn.Linear(in_dim, hidden, bias=False),
         position_embeddings=torch.nn.Embedding(16, hidden),
+        _grid_plans=collections.OrderedDict(),
     )
+    tower.grid_plan = functools.partial(_tower_cls().grid_plan, tower)
+    return tower
 
 
 def test_embed_accepts_matching_pixels():

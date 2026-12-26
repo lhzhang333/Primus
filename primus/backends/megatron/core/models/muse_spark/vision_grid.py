@@ -188,17 +188,21 @@ def vision_pixel_shuffle_index(grid_thw: torch.Tensor, merge: int, checked: bool
 
 
 def pixel_shuffle(
-    hidden_states: torch.Tensor, grid_thw: torch.Tensor, merge: int, checked: bool = False
+    hidden_states: torch.Tensor, grid_thw: torch.Tensor, merge: int, checked: bool = False, index=None
 ) -> torch.Tensor:
     """``(patches, d)`` -> ``(patches / merge**2, d * merge**2)``, HF's channel order (the
-    merge**2 patches of a block interleaved per channel)."""
+    merge**2 patches of a block interleaved per channel). ``index``: the grid's
+    :func:`vision_pixel_shuffle_index` on the hidden states' device, from a caller that keeps it."""
     dim = hidden_states.shape[-1]
     patches = sum(t * h * w for t, h, w in _rows(grid_thw, merge, checked))
     if hidden_states.shape[0] != patches:
         raise ValueError(
             f"pixel_shuffle: {hidden_states.shape[0]} rows, but image_grid_thw describes {patches} patches"
         )
-    index = host_to_device(vision_pixel_shuffle_index(grid_thw, merge, checked=True), hidden_states.device)
+    if index is None:
+        index = host_to_device(
+            vision_pixel_shuffle_index(grid_thw, merge, checked=True), hidden_states.device
+        )
     hidden_states = hidden_states[index]
     f = merge * merge
     return hidden_states.view(-1, f, dim).permute(0, 2, 1).reshape(-1, dim * f)

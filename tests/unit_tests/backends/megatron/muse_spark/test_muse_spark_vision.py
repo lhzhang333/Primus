@@ -1789,6 +1789,60 @@ def test_the_lean_layers_run_their_bf16x3_linears(_one_rank, lean, bf16x3, leadi
     assert took == [True] and len(gemms) == 2 * through_block
 
 
+def test_the_grid_plan_is_kept_and_gives_the_same_bits(_one_rank, monkeypatch):
+    """The index tensors of a grid are built once and kept for the last GRID_PLANS grids; a
+    forward from a kept plan gives the features and gradients of one that builds them."""
+    from primus.backends.megatron.core.models.muse_spark import (
+        muse_spark_vision_model as vm,
+    )
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config import (
+        vision_config_from_text_config,
+    )
+
+    torch.manual_seed(0)
+    tower = vm.MuseSparkVisionModel(
+        vision_config_from_text_config(_text_config(muse_spark_vision_fields=SMALL_FIELDS))
+    )
+    pixels, probe = _lean_inputs(tower)
+    built = []
+    real = vm.vision_window_index
+    monkeypatch.setattr(vm, "vision_window_index", lambda *a, **k: built.append(1) or real(*a, **k))
+    # nothing kept: every forward builds its index tensors
+    monkeypatch.setattr(vm, "GRID_PLANS", 0)
+    want = _tower_step(tower, pixels, _LEAN_GRID, probe)
+    _same_bits(want, _tower_step(tower, pixels, _LEAN_GRID, probe))
+    assert len(tower._grid_plans) == 0 and len(built) == 2
+    monkeypatch.setattr(vm, "GRID_PLANS", 2)
+    _same_bits(want, _tower_step(tower, pixels, _LEAN_GRID, probe))  # built and kept
+    _same_bits(want, _tower_step(tower, pixels, _LEAN_GRID, probe))  # from the kept plan
+    _same_bits(want, _tower_step(tower, pixels, _LEAN_GRID.to(torch.int32), probe))  # the same grid
+    assert len(built) == 3 and len(tower._grid_plans) == 1
+    plan = tower.grid_plan(_LEAN_GRID.clone(), torch.device("cpu"))
+    assert plan is tower.grid_plan(_LEAN_GRID, "cpu") and plan.patches == 88
+    assert torch.equal(plan.window_index.sort().values, torch.arange(88))  # a permutation
+    assert torch.equal(plan.window_inverse, torch.argsort(plan.window_index))
+    assert torch.equal(plan.shuffle, vg.vision_pixel_shuffle_index(_LEAN_GRID, 2))
+    # the last GRID_PLANS grids are kept; the least recently used one goes first
+    a, b = torch.tensor([[1, 2, 2]]), torch.tensor([[1, 2, 4]])
+    tower.grid_plan(a, "cpu")
+    assert tower.grid_plan(_LEAN_GRID, "cpu") is plan
+    tower.grid_plan(b, "cpu")  # drops a
+    assert len(tower._grid_plans) == 2 and len(built) == 5
+    assert tower.grid_plan(_LEAN_GRID, "cpu") is plan and len(built) == 5
+    tower.grid_plan(a, "cpu")  # built again, drops b
+    assert len(built) == 6 and len(tower._grid_plans) == 2
+    # a grid of another dtype with a kept grid's numbers still reaches the check
+    with pytest.raises(ValueError, match="int32 or int64"):
+        tower.grid_plan(a.to(torch.uint8), "cpu")
+    # inference mode neither reads nor keeps a plan
+    with torch.inference_mode():
+        assert tower.grid_plan(a, "cpu") is not tower.grid_plan(a, "cpu")
+    assert len(built) == 8 and len(tower._grid_plans) == 2
+    # a move of the module drops the kept plans
+    tower.float()
+    assert len(tower._grid_plans) == 0
+
+
 def _ddp_pre_hook(seen):
     """A forward pre-hook that reads as Megatron DDP's (``overlap_param_gather``)."""
 
