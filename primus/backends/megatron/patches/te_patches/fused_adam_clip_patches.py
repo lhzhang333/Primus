@@ -26,12 +26,27 @@ scaling (``expert_dp / dp`` with ``average_in_collective``, else ``1 / dp``) fro
 a pass over the expert gradient buffers into the same in-register multiply. The
 expert buffers then hold unscaled gradients until Adam, and the global norm
 weights the expert part by the factor.
+
+``PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE=1`` does the same for the gradient scaling
+of a per-token loss (``calculate_per_token_loss``: ``1 / num_tokens`` over every
+gradient buffer after the backward, a read-modify-write pass over all
+gradients; 19 ms of a Muse Spark SFT proxy step with 19.3e9 fp32 gradients on
+one MI455X). ``DistributedDataParallel.scale_gradients`` only remembers the
+factor; the chained optimizer step multiplies the global norm by it and Adam
+applies it together with the clip coefficient, in registers. The buffers hold
+unscaled gradients until Adam, and the update differs from the scaled-buffer one
+by the rounding of one fp32 multiply instead of two. A step the factor cannot
+ride is scaled on the buffers as Megatron does, before its gradients are
+prepared: an optimizer that is not a chain of distributed optimizers over
+exactly the model chunks that deferred, chunks with different factors, a step
+that does not go through the chained step.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import weakref
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -94,6 +109,105 @@ def _defer_expert_grad_scaling(ddp) -> None:
             bucket.gradient_scaling_factor = 1.0
         for param in buffer.params:
             param._primus_deferred_grad_scale = factor
+
+
+def _token_grad_scale_enabled() -> bool:
+    return os.environ.get("PRIMUS_FUSED_ADAM_TOKEN_GRAD_SCALE", "0") == "1"
+
+
+# id(model chunk) -> (weak reference to it, the factor its gradient buffers still owe, Megatron's
+# scale_gradients): the gradient scaling of the step in flight that Adam is to apply.
+_DEFERRED_SCALE: dict = {}
+
+
+def _defer_scale_gradients(ddp, scaling_factor, original) -> None:
+    """``DistributedDataParallel.scale_gradients`` that leaves the buffers alone and remembers the
+    factor. ``original``: Megatron's method, for a step that has to scale the buffers after all."""
+
+    # Megatron has just branched on the token count this factor comes from: no new device wait
+    factor = float(scaling_factor)
+    kept = _DEFERRED_SCALE.get(id(ddp))
+    if kept is not None and kept[0]() is ddp:
+        factor *= kept[1]
+    _DEFERRED_SCALE[id(ddp)] = (weakref.ref(ddp), factor, original)
+
+
+def _drop_deferred_scale(ddp) -> None:
+    """The gradients a deferred factor belonged to are being zeroed."""
+
+    _DEFERRED_SCALE.pop(id(ddp), None)
+
+
+def _apply_deferred_scales() -> None:
+    """Scale the gradient buffers by every factor still owed, the way Megatron does."""
+
+    owed = list(_DEFERRED_SCALE.values())
+    _DEFERRED_SCALE.clear()
+    for ref, factor, original in owed:
+        ddp = ref()
+        if ddp is not None and factor != 1.0:
+            original(ddp, factor)
+
+
+def _take_deferred_scale(optimizer) -> float:
+    """The factor the model chunks of ``optimizer`` deferred in this step, for its Adams to apply
+    (1.0 when none did). Called before the gradients are prepared: a state that one factor inside
+    Adam cannot express is settled on the buffers here and gives 1.0."""
+
+    if not _DEFERRED_SCALE:
+        return 1.0
+    children = getattr(optimizer, "chained_optimizers", None) or [optimizer]
+    chunks, known = set(), True
+    for child in children:
+        if getattr(child, "is_stub_optimizer", False):
+            continue
+        model_chunks = getattr(child, "model_chunks", None)
+        if model_chunks is None:
+            known = False
+            break
+        chunks.update(id(chunk) for chunk in model_chunks)
+    live = {key: kept[1] for key, kept in _DEFERRED_SCALE.items() if kept[0]() is not None}
+    factors = set(live.values())
+    if known and len(factors) == 1 and set(live) == chunks:
+        _DEFERRED_SCALE.clear()
+        return factors.pop()
+    _apply_deferred_scales()
+    return 1.0
+
+
+def _defer_ddp_scale_gradients(ddp_type) -> None:
+    """``ddp_type.scale_gradients`` remembers its factor for Adam; ``zero_grad_buffer`` forgets it."""
+
+    original_scale_gradients = ddp_type.scale_gradients
+    original_zero_grad_buffer = ddp_type.zero_grad_buffer
+
+    @wraps(original_scale_gradients)
+    def patched_scale_gradients(self, scaling_factor):
+        _defer_scale_gradients(self, scaling_factor, original_scale_gradients)
+
+    @wraps(original_zero_grad_buffer)
+    def patched_zero_grad_buffer(self, *args, **kwargs):
+        _drop_deferred_scale(self)
+        return original_zero_grad_buffer(self, *args, **kwargs)
+
+    ddp_type.scale_gradients = patched_scale_gradients
+    ddp_type.zero_grad_buffer = patched_zero_grad_buffer
+
+
+def _settle_scale_before_prepare_grads(optimizer_type) -> None:
+    """``optimizer_type.prepare_grads`` first scales the buffers by any factor still owed: a step
+    that is not the chained step with the device clip (which takes the factor before it prepares
+    the gradients) gets Megatron's scaled buffers."""
+
+    original_prepare_grads = optimizer_type.prepare_grads
+
+    @wraps(original_prepare_grads)
+    def patched_prepare_grads(self, *args, **kwargs):
+        if _DEFERRED_SCALE:
+            _apply_deferred_scales()
+        return original_prepare_grads(self, *args, **kwargs)
+
+    optimizer_type.prepare_grads = patched_prepare_grads
 
 
 def _grad_prescale(optimizer) -> float:
@@ -449,6 +563,9 @@ def _chained_step_with_device_clip(optimizer, fused_adam_type):
     """Run ChainedOptimizer.step while deferring clipping to each fused Adam."""
 
     optimizer.grad_norms_by_group = {}
+    # the per-token loss's gradient scale that scale_gradients left to Adam; taken (or settled on
+    # the buffers) before the gradients are prepared
+    token_scale = _take_deferred_scale(optimizer)
     found_inf_flag = optimizer.prepare_grads()
     if found_inf_flag:
         return False, None, None
@@ -467,6 +584,8 @@ def _chained_step_with_device_clip(optimizer, fused_adam_type):
         )
 
     grad_norm = _get_grad_norm_tensor(optimizer)
+    if token_scale != 1.0:
+        grad_norm = grad_norm * token_scale
     for child_optimizer in optimizer.chained_optimizers:
         if getattr(child_optimizer, "is_stub_optimizer", False):
             continue
@@ -488,7 +607,7 @@ def _chained_step_with_device_clip(optimizer, fused_adam_type):
         _reject_param_remainders(inner_optimizer)
         inner_optimizer._primus_clip_norm = grad_norm
         inner_optimizer._primus_clip_max_norm = float(child_optimizer.config.clip_grad)
-        inner_optimizer._primus_grad_prescale = _grad_prescale(child_optimizer)
+        inner_optimizer._primus_grad_prescale = _grad_prescale(child_optimizer) * token_scale
         _prepare_bf16_writeback(child_optimizer, fused_adam_type)
 
     num_zeros_in_grad = optimizer.count_zeros() if optimizer.config.log_num_zeros_in_grad else None
@@ -623,6 +742,9 @@ def _install_patch() -> None:
     def patched_adam_step(self, closure=None, grad_scaler=None):
         if grad_scaler is not None:
             raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP does not currently compose with an AMP GradScaler")
+        if _DEFERRED_SCALE:
+            # a step that prepared no gradients through Megatron's optimizers: scale the buffers now
+            _apply_deferred_scales()
         try:
             return original_adam_step(self, closure=closure, grad_scaler=None)
         finally:
@@ -748,6 +870,23 @@ def _install_patch() -> None:
 
         DistributedDataParallel.__init__ = patched_ddp_init
 
+    if _token_grad_scale_enabled():
+        from megatron.core.distributed.distributed_data_parallel import (
+            DistributedDataParallel as ddp_type,
+        )
+
+        _defer_ddp_scale_gradients(ddp_type)
+        # every optimizer that prepares gradients itself (the chained one asks its children)
+        seen, stack = set(), [MegatronOptimizer]
+        while stack:
+            optimizer_type = stack.pop()
+            stack.extend(optimizer_type.__subclasses__())
+            if optimizer_type in seen or optimizer_type is ChainedOptimizer:
+                continue
+            seen.add(optimizer_type)
+            if "prepare_grads" in vars(optimizer_type) and optimizer_type is not MegatronOptimizer:
+                _settle_scale_before_prepare_grads(optimizer_type)
+
     mark_patched(FusedAdam, _PATCH_KEY)
     log_rank_0(
         f"[Patch:{_PATCH_KEY}] enabled: device gradient norm and clip coefficient "
@@ -765,6 +904,11 @@ def _install_patch() -> None:
         )
         + ("; BF16 DDP gradient shards are consumed directly by Adam." if _bf16_grad_enabled() else "")
         + ("; expert gradient scaling is applied inside Adam." if _expert_grad_scale_enabled() else "")
+        + (
+            "; the per-token loss's gradient scaling is applied inside Adam."
+            if _token_grad_scale_enabled()
+            else ""
+        )
         + (
             "; static BF16 unity loss scale is logged from CPU without a device sync."
             if _static_bf16_loss_scale_cpu_enabled()
