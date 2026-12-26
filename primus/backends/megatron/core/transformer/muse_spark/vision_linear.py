@@ -22,6 +22,16 @@ the pieces' own rounding. The backward is the same on the output gradient ``g``:
 Per GEMM the result differs from the fp32 one by a few 1e-6 of its norm (an fp32 GEMM's own
 rounding is about 1e-6; a bf16 GEMM's is about 2e-3), so the tower stays an fp32 tower.
 
+``muse_spark_vision_bf16x1_backward`` keeps that forward and computes the two gradients from
+the leading pieces alone:
+
+    dx ~= g_hi W_hi        dW ~= g_hi^T x_hi
+
+one bf16 GEMM each instead of three, five GEMMs per linear instead of nine. The features, and
+with them the loss, stay the fp32 tower's; the gradients carry the rounding of bf16 operands
+(about 1e-3 of a GEMM's result) under an fp32 accumulation and an fp32 residual stream. The
+bias gradient is the fp32 sum either way.
+
 The activation and gradient pieces are formed by one kernel per tensor (the router's hi + lo
 split); the weight's pieces are kept on the module and formed again when the weight may have
 changed: after any optimizer step, when its version counter moved or when its storage did
@@ -167,10 +177,11 @@ def _gemm3(gemm, a, b, trans_a, trans_b, out=None):
 
 class _Bf16x3Linear(torch.autograd.Function):
     """``F.linear(x, weight, bias)`` for fp32 operands on bf16 GEMMs (see the module docstring).
-    ``w_hi`` / ``w_lo``: the weight's pieces; ``backend``: ``(gemm, split)``."""
+    ``w_hi`` / ``w_lo``: the weight's pieces; ``backend``: ``(gemm, split)``; ``leading``: the
+    backward from the leading pieces alone (``muse_spark_vision_bf16x1_backward``)."""
 
     @staticmethod
-    def forward(ctx, x, weight, bias, w_hi, w_lo, backend):
+    def forward(ctx, x, weight, bias, w_hi, w_lo, backend, leading):
         gemm, split = backend
         x_pieces = split(_rows(x))
         out = _gemm3(gemm, x_pieces, (w_hi, w_lo), False, True)
@@ -178,9 +189,13 @@ class _Bf16x3Linear(torch.autograd.Function):
             out += bias
         # the pieces go with the saved tensors: a backward without retain_graph releases them,
         # where attributes of ctx would live as long as the graph does
-        ctx.save_for_backward(weight, x_pieces[0], x_pieces[1], w_hi, w_lo)
+        if leading:
+            ctx.save_for_backward(weight, x_pieces[0], w_hi)
+        else:
+            ctx.save_for_backward(weight, x_pieces[0], x_pieces[1], w_hi, w_lo)
         ctx.backend = backend
         ctx.shape = x.shape
+        ctx.leading = leading
         return out.view(*x.shape[:-1], out.shape[-1])
 
     @staticmethod
@@ -190,26 +205,41 @@ class _Bf16x3Linear(torch.autograd.Function):
             hand_over,
         )
 
-        weight, x_hi, x_lo, w_hi, w_lo = ctx.saved_tensors
-        x_pieces, w_pieces = (x_hi, x_lo), (w_hi, w_lo)
         gemm, split = ctx.backend
         need_x, need_w, need_b = ctx.needs_input_grad[:3]
         g = _rows(grad if grad.dtype == torch.float32 else grad.float())
         dx = dw = db = None
-        if need_x or need_w:
-            g_pieces = split(g)
-        if need_x:
-            dx = _gemm3(gemm, g_pieces, w_pieces, False, False).view(ctx.shape)
-        if need_w:
-            main = accum_target(weight)
-            if main is not None and main.dtype == torch.float32:
-                _gemm3(gemm, g_pieces, x_pieces, True, False, out=main)
-                dw = hand_over(weight)
-            else:
-                dw = _gemm3(gemm, g_pieces, x_pieces, True, False)
+        if ctx.leading:
+            weight, x_hi, w_hi = ctx.saved_tensors
+            f32 = torch.float32
+            if need_x or need_w:
+                g_hi = g.to(torch.bfloat16)
+            if need_x:
+                dx = gemm(g_hi, w_hi, f32, False, False, False, 0.0, None).view(ctx.shape)
+            if need_w:
+                main = accum_target(weight)
+                if main is not None and main.dtype == torch.float32:
+                    gemm(g_hi, x_hi, f32, True, False, False, 1.0, main)
+                    dw = hand_over(weight)
+                else:
+                    dw = gemm(g_hi, x_hi, f32, True, False, False, 0.0, None)
+        else:
+            weight, x_hi, x_lo, w_hi, w_lo = ctx.saved_tensors
+            x_pieces, w_pieces = (x_hi, x_lo), (w_hi, w_lo)
+            if need_x or need_w:
+                g_pieces = split(g)
+            if need_x:
+                dx = _gemm3(gemm, g_pieces, w_pieces, False, False).view(ctx.shape)
+            if need_w:
+                main = accum_target(weight)
+                if main is not None and main.dtype == torch.float32:
+                    _gemm3(gemm, g_pieces, x_pieces, True, False, out=main)
+                    dw = hand_over(weight)
+                else:
+                    dw = _gemm3(gemm, g_pieces, x_pieces, True, False)
         if need_b:
             db = g.sum(0)
-        return dx, dw, db, None, None, None
+        return dx, dw, db, None, None, None, None
 
 
 def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
@@ -218,7 +248,8 @@ def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
     weight, an input too small to gain (``_MIN_WORK``), a tensor too large for the split
     kernel, or tensor-parallel work inside Megatron's linear (``kwargs``: the arguments
     Megatron's parallel linears pass to their GEMM). ``holder``: the module that keeps the
-    weight's pieces."""
+    weight's pieces; its ``config.vision_bf16x1_backward`` asks for the backward from the
+    leading pieces alone."""
     if (
         input.dtype != torch.float32
         or weight.dtype != torch.float32
@@ -245,7 +276,8 @@ def bf16x3_linear(holder, input, weight, bias=None, **kwargs):
     if bf16x3_unavailable_reason() is not None:
         return None
     w_hi, w_lo = _weight_pieces(holder, weight, _BACKEND[1])
-    return _Bf16x3Linear.apply(input, weight, bias, w_hi, w_lo, _BACKEND)
+    leading = bool(getattr(getattr(holder, "config", None), "vision_bf16x1_backward", False))
+    return _Bf16x3Linear.apply(input, weight, bias, w_hi, w_lo, _BACKEND, leading)
 
 
 class _Bf16x3Mixin:

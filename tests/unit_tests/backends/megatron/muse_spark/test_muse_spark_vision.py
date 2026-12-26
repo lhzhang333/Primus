@@ -1438,6 +1438,108 @@ def test_the_bf16x3_weight_gradient_goes_into_main_grad(bf16x3, monkeypatch):
     assert ((w.grad.double() - ref).norm() / ref.norm()).item() < 2e-5
 
 
+def test_the_bf16x1_backward_uses_the_leading_pieces(bf16x3, monkeypatch):
+    """``vision_bf16x1_backward``: the forward as without it (three GEMMs, the same bits), the
+    input and weight gradients as one bf16 GEMM each of the leading pieces, the bias gradient the
+    fp32 sum; nothing of the low pieces is kept for the backward."""
+    from primus.backends.megatron.core.transformer.muse_spark import norm_wgrad_accum
+
+    vl, gemms, splits = bf16x3
+    torch.manual_seed(0)
+    x = torch.randn(6, 1, 12, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(10, 12))
+    b = torch.nn.Parameter(torch.randn(10))
+    seed = torch.randn(6, 1, 10)
+    full = vl.bf16x3_linear(SimpleNamespace(), x, w, bias=b)
+    gemms.clear()
+    splits.clear()
+    holder = SimpleNamespace(config=SimpleNamespace(vision_bf16x1_backward=True))
+    out = vl.bf16x3_linear(holder, x, w, bias=b)
+    assert torch.equal(out, full) and len(gemms) == 3
+    assert len(out.grad_fn.saved_tensors) == 3  # the weight, x_hi, w_hi
+    dx, dw, db = torch.autograd.grad(out, (x, w, b), seed)
+    assert gemms[3:] == [(False, False, 0.0), (True, False, 0.0)]  # dgrad NN, wgrad TN: one GEMM each
+    assert splits == [(10, 12), (6, 12)]  # the weight and the activation; the gradient is only rounded
+    g_hi, x_hi, w_hi = (
+        t.detach().to(torch.bfloat16).double() for t in (seed.reshape(6, 10), x.reshape(6, 12), w)
+    )
+    for got, want in ((dx.reshape(6, 12), g_hi @ w_hi), (dw, g_hi.t() @ x_hi)):
+        assert got.dtype == torch.float32
+        torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(db, seed.reshape(6, 10).sum(0))
+    # against the fp32 linear: the forward to 16 bits, the gradients to a bf16 operand's rounding
+    ref = _linear_reference(x, w, b, seed)
+    assert ((out.detach().double() - ref[0]).norm() / ref[0].norm()).item() < 2e-5
+    for got, want in ((dx, ref[1]), (dw, ref[2])):
+        err = ((got.double() - want).norm() / want.norm()).item()
+        assert 2e-5 < err < 1e-2
+    # only what is asked for is computed
+    gemms.clear()
+    frozen = torch.nn.Parameter(torch.randn(10, 12), requires_grad=False)
+    torch.autograd.grad(vl.bf16x3_linear(holder, x, frozen), x, seed)
+    assert len(gemms) == 4
+    # the weight gradient goes into an fp32 main_grad by its GEMM
+    monkeypatch.setattr(
+        norm_wgrad_accum,
+        "accum_target",
+        lambda p: p.main_grad if p.requires_grad and hasattr(p, "grad_added_to_main_grad") else None,
+    )
+    w.main_grad, w.grad_added_to_main_grad = torch.ones(10, 12), False
+    gemms.clear()
+    vl.bf16x3_linear(holder, x.detach(), w).backward(seed)
+    assert gemms[3:] == [(True, False, 1.0)] and w.grad_added_to_main_grad is True
+    torch.testing.assert_close(w.main_grad.double() - 1, g_hi.t() @ x_hi, rtol=1e-5, atol=1e-5)
+    # a second backward needs retain_graph, as for the three-GEMM backward
+    out = vl.bf16x3_linear(holder, x, w)
+    torch.autograd.grad(out, x, seed)
+    with pytest.raises(RuntimeError, match="second time"):
+        torch.autograd.grad(out, x, seed)
+
+
+def test_the_vision_layers_pass_the_bf16x1_backward_on(_one_rank, bf16x3):
+    """The switch reaches the tower's linears through their config: the same features, a third
+    of the backward GEMMs, gradients within a bf16 operand's rounding of the three-GEMM ones."""
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config import (
+        vision_config_from_text_config,
+    )
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model import (
+        MuseSparkVisionModel,
+    )
+
+    _, gemms, _ = bf16x3
+    torch.manual_seed(0)
+    flags = dict(muse_spark_vision_fields=SMALL_FIELDS, muse_spark_vision_bf16x3_gemm=True)
+    towers = {
+        name: MuseSparkVisionModel(vision_config_from_text_config(_text_config(**flags, **extra)))
+        for name, extra in (("x3", {}), ("x1", {"muse_spark_vision_bf16x1_backward": True}))
+    }
+    towers["x1"].load_state_dict(towers["x3"].state_dict())
+    grid = torch.tensor([[1, 4, 6]])
+    pixels = torch.randn(24, towers["x3"].patch_embed.in_features)
+    probe = torch.randn(6, 256)
+    outs, grads, counts = {}, {}, {}
+    for name, model in towers.items():
+        fc1 = model.decoder.layers[0].mlp.linear_fc1
+        assert fc1.config.vision_bf16x1_backward is (name == "x1")
+        model.train()
+        gemms.clear()
+        out = model(pixels, grid)
+        forward = len(gemms)
+        (out * probe).sum().backward()
+        counts[name] = (forward, len(gemms) - forward)
+        outs[name] = out.detach()
+        grads[name] = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert torch.equal(outs["x1"], outs["x3"])
+    assert counts["x3"] == (3 * 4 * 3, 3 * 4 * 6) and counts["x1"] == (3 * 4 * 3, 3 * 4 * 2)
+    assert grads["x1"].keys() == grads["x3"].keys()
+    worst = 0.0
+    for name, ref in grads["x3"].items():
+        err = ((grads["x1"][name] - ref).norm() / ref.norm().clamp_min(1e-12)).item()
+        assert err < 2e-2, name
+        worst = max(worst, err)
+    assert worst > 1e-5  # not the three-GEMM gradients
+
+
 def test_the_bf16x3_weight_pieces_follow_the_weight(bf16x3, monkeypatch):
     vl, _, splits = bf16x3
     torch.manual_seed(0)
@@ -1673,14 +1775,16 @@ def test_the_lean_layers_are_megatrons_layers_bit_for_bit(_one_rank, lean):
     assert took[-1] and torch.equal(out, block(pixels, _LEAN_GRID))
 
 
-def test_the_lean_layers_run_their_bf16x3_linears(_one_rank, lean, bf16x3):
+@pytest.mark.parametrize("leading", [False, True])
+def test_the_lean_layers_run_their_bf16x3_linears(_one_rank, lean, bf16x3, leading):
     _, took = lean
     _, gemms, _ = bf16x3
-    block, loop = _lean_towers(muse_spark_vision_bf16x3_gemm=True)
+    block, loop = _lean_towers(muse_spark_vision_bf16x3_gemm=True, muse_spark_vision_bf16x1_backward=leading)
     pixels, probe = _lean_inputs(block)
     want = _tower_step(block, pixels, _LEAN_GRID, probe)
     through_block = len(gemms)
-    assert through_block == 3 * (4 * 9)  # four linears a layer; forward, dgrad and wgrad
+    # four linears a layer; three GEMMs for the forward, three or (bf16x1 backward) one for dgrad and for wgrad
+    assert through_block == 3 * (4 * (5 if leading else 9))
     _same_bits(want, _tower_step(loop, pixels, _LEAN_GRID, probe))
     assert took == [True] and len(gemms) == 2 * through_block
 
@@ -1948,6 +2052,14 @@ def test_vision_config_from_text_config():
         vision_config_from_text_config(
             _text_config(muse_spark_vision_fields=small, muse_spark_vision_bf16x3_gemm=True)
         ).vision_bf16x3_gemm
+        is True
+    )
+    # the leading-piece backward of those linears: off unless asked for
+    assert c.vision_bf16x1_backward is False
+    assert (
+        vision_config_from_text_config(
+            _text_config(muse_spark_vision_fields=small, muse_spark_vision_bf16x1_backward=True)
+        ).vision_bf16x1_backward
         is True
     )
     with pytest.raises(ValueError, match="unknown Muse Spark vision config fields"):

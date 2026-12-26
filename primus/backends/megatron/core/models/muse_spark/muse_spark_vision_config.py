@@ -116,6 +116,10 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     """The layers' linears are ``vision_linear``'s: an fp32 GEMM runs as three bf16 GEMMs with
     fp32 accumulation where that applies (``muse_spark_vision_bf16x3_gemm``; the ``local``
     backend only)."""
+    vision_bf16x1_backward: bool = False
+    """With ``vision_bf16x3_gemm``: the linears' backward GEMMs from the leading bf16 pieces
+    alone, one GEMM each instead of three (``muse_spark_vision_bf16x1_backward``); the forward
+    is unchanged."""
     vision_lean_layers: bool = False
     """With ``vision_fused_attention``: the layers' operations run as one loop over the built
     modules' weights instead of through Megatron's block, layer, attention, MLP and linear
@@ -201,6 +205,7 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
     kw["vision_turbo_attention"] = config_flag(text_config, "muse_spark_vision_turbo_attention", False)
     kw["vision_fused_attention"] = config_flag(text_config, "muse_spark_vision_fused_attention", False)
     kw["vision_bf16x3_gemm"] = config_flag(text_config, "muse_spark_vision_bf16x3_gemm", False)
+    kw["vision_bf16x1_backward"] = config_flag(text_config, "muse_spark_vision_bf16x1_backward", False)
     kw["vision_lean_layers"] = config_flag(text_config, "muse_spark_vision_lean_layers", False)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:

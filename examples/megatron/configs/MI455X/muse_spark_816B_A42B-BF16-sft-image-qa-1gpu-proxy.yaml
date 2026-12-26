@@ -75,6 +75,10 @@ modules:
       # the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (16 significant
       # bits of both operands; no effect on a bf16 tower)
       muse_spark_vision_bf16x3_gemm: ${PRIMUS_VISION_BF16X3_GEMM:true}
+      # a tier of the fp32 tower, off by default: the backward GEMMs of those linears from the
+      # leading bf16 pieces alone (one GEMM instead of three). The forward, and so the features
+      # and the loss, stay fp32-level; the gradients carry bf16 operand rounding
+      muse_spark_vision_bf16x1_backward: ${PRIMUS_VISION_BF16X1_BACKWARD:false}
       # the layers' operations as one loop instead of through Megatron's layer modules: the same
       # kernels and bits, without the host time between them (the tower's forward is host-bound)
       muse_spark_vision_lean_layers: ${PRIMUS_VISION_LEAN_LAYERS:true}

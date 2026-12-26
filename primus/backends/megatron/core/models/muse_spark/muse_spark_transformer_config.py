@@ -247,6 +247,15 @@ class MuseSparkTransformerConfig(TransformerConfig):
     straight into the weight's fp32 ``main_grad``. gfx1250 with Primus-Turbo and the ``local``
     linear backend; anywhere else, and in a bf16 tower, the linears run as without the flag."""
 
+    muse_spark_vision_bf16x1_backward: bool = False
+    """With ``muse_spark_vision_bf16x3_gemm``: the backward GEMMs of those linears (the input
+    and the weight gradient) from the leading bf16 pieces alone, ``g_hi W_hi`` and
+    ``g_hi^T x_hi``: one bf16 GEMM each instead of three, five GEMMs per linear instead of nine.
+    The forward keeps its three GEMMs, so the features and the loss stay the fp32 tower's; the
+    gradients carry the rounding of bf16 operands (about 1e-3 of a GEMM's result, with fp32
+    accumulation and an fp32 residual stream: between the fp32 tower and a bf16 tower). Off by
+    default: a precision / speed tier of the fp32 tower, not the fp32 tower itself."""
+
     muse_spark_vision_lean_layers: bool = False
     """With ``muse_spark_vision_fused_attention``: the vision layers' operations (norm, QKV
     linear, attention, output linear, residual, norm, MLP, residual) run as one loop over the
@@ -299,6 +308,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision_turbo_attention",
             "muse_spark_vision_fused_attention",
             "muse_spark_vision_bf16x3_gemm",
+            "muse_spark_vision_bf16x1_backward",
             "muse_spark_vision_lean_layers",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",
