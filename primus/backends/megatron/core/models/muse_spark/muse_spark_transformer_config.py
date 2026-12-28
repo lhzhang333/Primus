@@ -248,18 +248,6 @@ class MuseSparkTransformerConfig(TransformerConfig):
     accumulation and an fp32 residual stream: between the fp32 tower and a bf16 tower). Off by
     default: a precision / speed tier of the fp32 tower, not the fp32 tower itself."""
 
-    muse_spark_vision_lean_layers: bool = False
-    """With ``muse_spark_vision_fused_attention``: the vision layers' operations (norm, QKV
-    linear, attention, output linear, residual, norm, MLP, residual) run as one loop over the
-    built modules' weights instead of through Megatron's ``TransformerBlock`` /
-    ``TransformerLayer`` / ``SelfAttention`` / ``MLP`` / parallel-linear modules: the same
-    kernels on the same values in the same order (the same bits), without the host time
-    between them, which is what bounds the tower's forward once its attention is fast. The
-    forward pre-hooks of the linears still run (DDP's ``overlap_param_gather``). Where it does
-    not apply (dropout, recompute, offloading, CUDA graphs, tensor parallelism, the ``te``
-    backend, a replaced or hooked module, no autograd) the layers run through Megatron's
-    block."""
-
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
     linears, torch LayerNorm) or ``te`` (Transformer Engine's); the same parameter names."""
@@ -299,7 +287,6 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision_fused_attention",
             "muse_spark_vision_bf16x3_gemm",
             "muse_spark_vision_bf16x1_backward",
-            "muse_spark_vision_lean_layers",
             "muse_spark_vision_flydsl_attention",
             "muse_spark_mega_moe",
             "muse_spark_mega_moe_post_norm_overlap",

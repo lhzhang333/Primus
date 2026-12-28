@@ -134,7 +134,6 @@ GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train posttrain \
 | `PRIMUS_VISION_FUSED_ATTENTION` | `true` | every vision layer's QKV split and RoPE as one Triton kernel in front of the FlyDSL kernels, and one behind their backward (`muse_spark_vision_fused_attention`; needs `PRIMUS_VISION_FLYDSL_ATTENTION`); `false`: Megatron's attention forward around the FlyDSL kernels |
 | `PRIMUS_VISION_BF16X3_GEMM` | `true` | the fp32 tower's linear GEMMs as three bf16 GEMMs with fp32 accumulation (`muse_spark_vision_bf16x3_gemm`); no effect on a bf16 tower; `false`: fp32 GEMMs |
 | `PRIMUS_VISION_BF16X1_BACKWARD` | `false` | a tier of the fp32 tower (`muse_spark_vision_bf16x1_backward`; needs `PRIMUS_VISION_BF16X3_GEMM`): the linears' backward GEMMs from the leading bf16 pieces alone, one GEMM instead of three; the forward (features, loss) stays fp32-level, the gradients carry bf16 operand rounding; `false`: three GEMMs, fp32-level gradients |
-| `PRIMUS_VISION_LEAN_LAYERS` | `true` | the vision layers' operations as one loop instead of through Megatron's layer modules (`muse_spark_vision_lean_layers`; needs `PRIMUS_VISION_FUSED_ATTENTION`): the same kernels and bits, without the host time between them; `false`: Megatron's `TransformerBlock` |
 | `PRIMUS_NUM_EXPERTS` | `64` | experts per layer; `32` leaves the memory that `MBS=2` needs |
 | `MBS`, `GBS` | `1`, `2` | micro / global batch size |
 | `TRAIN_ITERS` | `20` | iterations |
