@@ -24,6 +24,14 @@ env:
   PRIMUS_FUSED_ADAM_CLIP: "1"
   PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
   PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  # the dense MXFP8 wgrads (QKV + gate, attention output, the latent projections) of the step's two
+  # micro-batches as one GEMM per weight, like the experts' (PRIMUS_TURBO_WGRAD_ACCUM_MERGE in the
+  # BF16 config): the fp32 main_grad is read and written once instead of twice, -30% of the dense
+  # wgrad time. The column copies of the first micro-batch are held meanwhile (~0.28 GiB per
+  # layer); they are quantized side by side, so nothing is copied. A step of more micro-batches
+  # merges them in groups of this limit (six of twelve: -43%, ~1.4 GiB per layer held). Needs a
+  # Primus-Turbo with the merged dense wgrad; an older one ignores the switch.
+  PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE: "2"
 
 exp_name: ${PRIMUS_EXP_NAME:muse_spark_816B_A42B-MXFP8-1gpu-proxy}
 
