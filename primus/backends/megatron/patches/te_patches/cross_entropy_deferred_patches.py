@@ -18,7 +18,13 @@ with the installed TE's rounding, so loss and gradient match it bit for bit:
 * TE with a separate FP32 gradient buffer (``cross_entropy_kernel`` takes a
   ``grad_input_ptr``) rounds once, after the upstream multiply in backward.
 * TE with ``cross_entropy_backward_kernel`` already builds the gradient in
-  backward itself, so the patch stays off (``te_defers_gradient``).
+  backward itself, so the patch stays off (``te_defers_gradient``). It only
+  records on Megatron's function that this gradient is rounded once
+  (``_primus_deferred_round_once``, as on the wrapper below) and that an
+  ignored row gets +0.0 where the wrapper and TE before it give
+  ``0.0 * upstream`` (``_primus_deferred_ignored_zero``): the kernels that
+  fold an elementwise op into the deferred cross entropy (Muse Spark's
+  soft-cap) read both there and check themselves against that TE.
 
 The first eligible call runs this path and the TE path it replaces (TE's
 ``overwrite_input`` one under ``te_ce_overwrite_input``, where the installed TE has it)
@@ -269,9 +275,14 @@ def patch_te_cross_entropy_deferred(ctx: PatchContext) -> None:
     if original is None or getattr(original, "_primus_deferred_ce", False):
         return
     if te_defers_gradient():
+        # nothing to defer; what folds an elementwise op into this cross entropy reads its rounding here
+        for fn in (original, language_module.te_parallel_cross_entropy):
+            if callable(fn):
+                fn._primus_deferred_round_once = True
+                fn._primus_deferred_ignored_zero = True
         log_rank_0(
             "[Patch:megatron.te.cross_entropy_deferred] skipped: the installed TE already "
-            "builds the cross entropy gradient in backward"
+            "builds the cross entropy gradient in backward (rounded once)"
         )
         return
     round_once = te_rounds_once()

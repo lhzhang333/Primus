@@ -627,15 +627,19 @@ class MuseSparkModel(GPTModel):
         m, cap = pending
         cross_entropy = language_module.te_parallel_cross_entropy
         round_once = getattr(cross_entropy, "_primus_deferred_round_once", None)
+        ignored_zero = getattr(cross_entropy, "_primus_deferred_ignored_zero", False)
         target = labels.transpose(0, 1).contiguous()
         tp_group = self.pg_collection.tp
         if (
             round_once is not None
             and eligible(logits, target, tp_group, False)
             and self._triton_softcap_ok(logits, m, cap)
-            and softcap_cross_entropy_matches(logits, target, m, cap, round_once, cross_entropy, tp_group)
+            and softcap_cross_entropy_matches(
+                logits, target, m, cap, round_once, cross_entropy, tp_group, ignored_zero
+            )
         ):
-            return softcap_cross_entropy(logits, target, m, cap, round_once).transpose(0, 1).contiguous()
+            loss = softcap_cross_entropy(logits, target, m, cap, round_once, ignored_zero)
+            return loss.transpose(0, 1).contiguous()
         return super().compute_language_model_loss(labels, self._softcap(logits, m, cap))
 
     def _triton_softcap_ok(self, logits, m, cap) -> bool:

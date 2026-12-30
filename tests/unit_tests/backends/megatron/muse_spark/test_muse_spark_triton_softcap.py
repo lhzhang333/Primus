@@ -95,6 +95,26 @@ def test_softcap_cross_entropy_is_bitwise_softcap_then_deferred_ce(vocab, round_
     assert torch.equal(a.grad, b.grad)
 
 
+def test_softcap_cross_entropy_ignored_rows_follow_the_cross_entropy():
+    """An ignored row under a negative upstream: -0.0 as the deferred patch gives (0.0 * upstream), +0.0 as a TE
+    that defers its gradient itself stores; every other row is the same."""
+    S, B, vocab = 48, 2, 5000
+    x = _logits(S * B, vocab).view(S, B, vocab)
+    target = torch.randint(0, vocab, (S, B), device=DEV)
+    target[::7] = -100
+    upstream = -torch.rand(S, B, device=DEV) - 0.5
+    grads = []
+    for ignored_zero in (False, True):
+        a = x.clone().requires_grad_()
+        loss = sk.softcap_cross_entropy(a * 1, target, MULT, CAP, True, ignored_zero)
+        (loss * upstream).sum().backward()
+        grads.append(a.grad)
+    ignored = target == -100
+    assert torch.equal(grads[0][~ignored], grads[1][~ignored])
+    assert torch.all(grads[0][ignored].view(torch.int16) == -32768)
+    assert torch.all(grads[1][ignored].view(torch.int16) == 0)
+
+
 def test_checks_accept_the_kernels_and_reject_a_mismatch():
     x = _logits(32 * 2, 3000).view(32, 2, 3000)
     target = torch.randint(0, 3000, (32, 2), device=DEV)

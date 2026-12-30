@@ -20,7 +20,8 @@ probes the installed torch once per device and the kernels follow it).
 
 * :func:`fused_softcap`: one kernel per pass (the forward writes z, the backward recomputes t3 from x).
 * :func:`softcap_cross_entropy`: the soft-cap folded into the deferred TE cross entropy
-  (``te_patches/cross_entropy_deferred_patches.py``). The forward reads x and never writes z; the backward
+  (``te_patches/cross_entropy_deferred_patches.py``, or a TE that defers its gradient itself: the same
+  statistics and rounding). The forward reads x and never writes z; the backward
   chains the cross-entropy gradient of z (rounded like the installed TE: ``round_once``, as the deferred cross
   entropy decides) through the soft-cap backward and writes dx over x. Loss and dx are bitwise those of the
   soft-cap followed by the deferred cross entropy: the reductions keep TE's geometry, and the forward reads z
@@ -200,6 +201,7 @@ def _softcap_ce_grad_kernel(
     IGNORE: tl.constexpr,
     ROUND_ONCE: tl.constexpr,
     ROUND_DT: tl.constexpr,
+    IGNORED_ZERO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -223,12 +225,15 @@ def _softcap_ce_grad_kernel(
         unscaled = tl.where(offsets == y, target_grad, p)
         unscaled = tl.where(y == IGNORE, 0.0, unscaled)
         g = (unscaled * upstream).to(tl.bfloat16).to(tl.float32)
+        if IGNORED_ZERO:
+            # a TE that defers by itself stores +0.0 on an ignored row, not 0.0 * upstream
+            g = tl.where(y == IGNORE, 0.0, g)
         tl.store(X + offsets, _softcap_dx(g, t3, m, cap, ROUND_DT), mask)
 
 
 class _SoftcapCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, target, m, cap, round_once):
+    def forward(ctx, x, target, m, cap, round_once, ignored_zero):
         vocab = x.shape[-1]
         rows = target.numel()
         block = min(MAX_BLOCK, triton.next_power_of_2(vocab))
@@ -249,6 +254,7 @@ class _SoftcapCrossEntropy(torch.autograd.Function):
             )
         ctx.save_for_backward(x.detach(), target, stats)
         ctx.block, ctx.m, ctx.cap, ctx.round_once = block, m, cap, bool(round_once)
+        ctx.ignored_zero = bool(ignored_zero)
         ctx.consumed = False
         return loss
 
@@ -263,19 +269,21 @@ class _SoftcapCrossEntropy(torch.autograd.Function):
         with torch.cuda.device(x.device):
             _softcap_ce_grad_kernel[(target.numel(),)](
                 x, target, stats, grad_output, x.shape[-1], ctx.m, ctx.cap, IGNORE_INDEX, ctx.round_once,
-                tanh_backward_rounds(x.device), min(ELEMENTWISE_BLOCK, ctx.block), num_warps=CE_GRAD_NUM_WARPS,
+                tanh_backward_rounds(x.device), ctx.ignored_zero, min(ELEMENTWISE_BLOCK, ctx.block),
+                num_warps=CE_GRAD_NUM_WARPS,
             )  # fmt: skip
         torch.autograd.graph.increment_version(x)
-        return x, None, None, None, None
+        return x, None, None, None, None, None
 
 
 def softcap_cross_entropy(
-    x: torch.Tensor, target: torch.Tensor, m: float, cap: float, round_once: bool
+    x: torch.Tensor, target: torch.Tensor, m: float, cap: float, round_once: bool, ignored_zero: bool = False
 ) -> torch.Tensor:
     """``loss[t] = CE(cap * tanh(x[t] * m / cap), target[t])`` (fp32, IGNORE_INDEX -> 0) for contiguous bf16 logits
     ``x`` ``[..., V]`` and int64 ``target`` ``[...]``; the backward writes dx over ``x``. ``round_once``: the
-    deferred cross entropy's gradient rounding for the installed TE."""
-    return _SoftcapCrossEntropy.apply(x, target, float(m), float(cap), bool(round_once))
+    deferred cross entropy's gradient rounding for the installed TE. ``ignored_zero``: its gradient of an ignored
+    row is +0.0 (a TE that defers by itself), not ``0.0 * upstream`` (the deferred patch, as TE before)."""
+    return _SoftcapCrossEntropy.apply(x, target, float(m), float(cap), bool(round_once), bool(ignored_zero))
 
 
 def softcap_matches_eager(logits: torch.Tensor, m: float, cap: float, eager) -> bool:
@@ -304,10 +312,12 @@ def softcap_cross_entropy_matches(
     round_once: bool,
     cross_entropy,
     tp_group,
+    ignored_zero: bool = False,
 ) -> bool:
     """Whether :func:`softcap_cross_entropy` is bit-identical to :func:`fused_softcap` followed by
     ``cross_entropy(z, target, tp_group, False)`` (Megatron's ``te_parallel_cross_entropy``: the deferred one, which
-    checks itself against TE) in this process, decided once per ``(vocab, m, cap, round_once)``: on the leading
+    checks itself against TE, or a TE that defers by itself) in this process, decided once per
+    ``(vocab, m, cap, round_once, ignored_zero)``: on the leading
     positions of the real logits and as many wide random ones with one ignored label."""
 
     def probe():
@@ -320,10 +330,10 @@ def softcap_cross_entropy_matches(
     return bitwise_check.passed(
         "muse_spark_softcap_cross_entropy",
         lambda: bitwise_check.outputs_and_grads(
-            lambda x, y: softcap_cross_entropy(x, y, m, cap, round_once), *probe()
+            lambda x, y: softcap_cross_entropy(x, y, m, cap, round_once, ignored_zero), *probe()
         ),
         lambda: bitwise_check.outputs_and_grads(
             lambda x, y: cross_entropy(fused_softcap(x, m, cap), y, tp_group, False), *probe()
         ),
-        key=(logits.shape[-1], float(m), float(cap), bool(round_once)),
+        key=(logits.shape[-1], float(m), float(cap), bool(round_once), bool(ignored_zero)),
     )

@@ -70,6 +70,10 @@ def test_skips_when_te_already_defers_the_gradient(monkeypatch):
     mod.patch_te_cross_entropy_deferred(_ctx())
     assert te_ext.te_parallel_cross_entropy is original
     assert language_module.te_parallel_cross_entropy is original
+    # ... and tells what folds an elementwise op into it (Muse Spark's soft-cap) how TE rounds
+    assert original._primus_deferred_round_once is True
+    assert original._primus_deferred_ignored_zero is True
+    assert not getattr(original, "_primus_deferred_ce", False)
 
 
 def _eligible_inputs():
