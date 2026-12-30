@@ -76,6 +76,27 @@ def test_fused_softcap_is_bitwise_the_eager_ops(vocab):
         assert torch.equal(a.grad, b.grad)
 
 
+@pytest.mark.parametrize("cap", [CAP, 0.3])
+def test_the_kernels_divide_by_cap_like_the_eager_ops(cap):
+    # a GPU aten.div by a scalar is the product with the fp32 reciprocal: for 0.3 that is not the correctly
+    # rounded quotient on 1008 of the 65536 bf16 values (for 20 it is on all); the kernels take the eager one
+    v = sk._every_bf16(DEV)
+    q = torch.empty_like(v)
+    inv = sk.cap_reciprocal(cap, DEV)
+    sk._div_cap_kernel[(32,)](v, q, 65536, cap, inv, MUL_INV=inv != 0.0, BLOCK=2048, num_warps=4)
+    assert bitwise_check.same_bits(q, v / cap)
+    # the tanh's linear region, where the last bit of the quotient reaches z and dx
+    torch.manual_seed(0)
+    x = (torch.randn(64, sk.CHECK_BLOCK, device=DEV) * 2).bfloat16()
+    a, b = x.clone().requires_grad_(), x.clone().requires_grad_()
+    za, zb = sk.fused_softcap(a, MULT, cap), msm.softcap_logits(b, MULT, cap)
+    assert torch.equal(za, zb)
+    g = torch.randn_like(za.float()).bfloat16()
+    za.backward(g)
+    zb.backward(g)
+    assert torch.equal(a.grad, b.grad)
+
+
 @pytest.mark.parametrize("round_once", [False, True])
 @pytest.mark.parametrize("vocab", [5000, 50257])
 def test_softcap_cross_entropy_is_bitwise_softcap_then_deferred_ce(vocab, round_once):
