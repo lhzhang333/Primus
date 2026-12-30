@@ -175,6 +175,10 @@ modules:
       # on bf16 matrix cores (the fp32 weight and dlogits as three bf16 pieces each). Together about -1% step time on
       # the BF16 and MXFP8 proxies; deterministic, last-bit loss differences against the plain paths.
       muse_spark_norm_wgrad_accum: true
+      # each gated residual and the centered norm after it as one autograd node: the norm's backward kernel adds the
+      # residual's other gradient as it stores (no autograd add launch), one launch finishes the three weight
+      # gradients; bitwise the separate nodes. Needs a Primus-Turbo with muse_gated_norm_bwd_accum (else: as before)
+      muse_spark_compile_fuse_next_norm: true
       grad_accum_batch_small: true
       muse_spark_router_bf16x3_gemm: true
       # the word-embedding gradient added into main_grad for the rows the batch touches (bitwise the

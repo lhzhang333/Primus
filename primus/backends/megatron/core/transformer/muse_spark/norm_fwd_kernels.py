@@ -175,17 +175,24 @@ def _rows(x):
     return x.reshape(-1, h).contiguous(), h
 
 
+def _out_like(x):
+    """The rows' output in ``x``'s shape, contiguous and not a view of a 2-D tensor: Megatron's layer replaces a view
+    output by a new tensor (``make_viewless_tensor``), which costs an autograd node and hides the tensor from the next
+    norm's hand-over (``norms.link_next_norm``)."""
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+
 def centered_norm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float):
     """``centered_norm_math(x, centered_gain(weight), eps)`` and that gain (fp32), formed in the kernel. The caller
     checks :func:`takes`."""
     x2, h = _rows(x)
     n = x2.shape[0]
     per_cu, warps = _CENTERED_CFG.get(h, (4, 4))
-    y = torch.empty_like(x2)
+    y = _out_like(x)
     gain = torch.empty(weight.shape, dtype=torch.float32, device=weight.device)
     grid = (min(n, per_cu * _num_cus(x.device)),)
     _centered_fwd_kernel[grid](x2, weight.contiguous(), gain, y, n, float(eps), H=h, num_warps=warps)
-    return y.view(x.shape), gain
+    return y, gain
 
 
 def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, eps: float):
@@ -198,7 +205,7 @@ def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, 
     n = b2.shape[0]
     has_post = post_weight is not None
     per_cu, warps, stages = _GATED_CFG.get((h, has_post), (2, 16 if h >= 8192 else 8, 0))
-    y = torch.empty_like(r2)
+    y = _out_like(residual)
     gate32 = gate.float().contiguous()
     pw = post_weight.contiguous() if has_post else gate32
     post_gain = (
@@ -220,7 +227,7 @@ def gated_residual_fwd(branch, residual, gate, post_weight, temperature: float, 
         STAGES=stages,
         num_warps=warps,
     )
-    return y.view(residual.shape), post_gain
+    return y, post_gain
 
 
 @triton.jit

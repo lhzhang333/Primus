@@ -11,6 +11,10 @@ CPU: the written-out backward math of the compiled regions against autograd of t
 regions with the switch on against the same calls with it off (input gradients, the weight gradient as it would
 land in ``main_grad``, determinism, the fallback without a ``main_grad``); on gfx1250 their forward is Primus's Triton
 forward (``norm_fwd_kernels.py``), checked against the eager formula.
+
+A gated residual linked to the centered norm after it (``norms.link_next_norm``) runs as one node: on CPU its
+plumbing with the written-out math in place of the kernels against autograd, on gfx1250 the linked modules against
+the unlinked ones, bit for bit.
 """
 
 from types import SimpleNamespace
@@ -182,6 +186,96 @@ def test_the_entry_points_decline_without_a_usable_main_grad():
     w = torch.nn.Parameter(torch.zeros(8))
     assert nwa.centered_norm_accum(x, w, 1e-5) is None
     assert nwa.gated_residual_accum(x, x, w, None, 0.3, 1e-6) is None
+    assert nwa.gated_residual_norm_accum(x, x, w, None, 0.3, 1e-6, w, 1e-5) is None
+
+
+# ---- CPU: the gated residual and the next centered norm as one node ----
+
+
+class _MathFwd:
+    """The forward kernels' interface (``norm_fwd_kernels``) with the eager formulas."""
+
+    @staticmethod
+    def gated_residual_fwd(branch, residual, gate, post_weight, temperature, eps):
+        post_gain = None if post_weight is None else centered_gain(post_weight)
+        return cn.gated_residual_math(branch, residual, gate, post_gain, temperature, eps), post_gain
+
+    @staticmethod
+    def centered_norm_fwd(x, weight, eps):
+        gain = centered_gain(weight)
+        return cn.centered_norm_math(x, gain, eps), gain
+
+
+class _MathBwd:
+    """The backward kernels' interface (Primus-Turbo ``muse_norm_bwd_kernel``) with the written-out math."""
+
+    muse_gated_residual_bwd_accum = staticmethod(cn.gated_residual_bwd_accum_math)
+
+    @staticmethod
+    def muse_gated_norm_bwd_accum(
+        branch, residual, gate, post_gain, x, norm_gain, g_norm, g_other, temperature, eps, norm_eps, gate_main,
+        post_main, norm_main, post_dtype, norm_dtype,
+    ):  # fmt: skip
+        dx = cn.centered_norm_bwd_accum_math(x, norm_gain, g_norm, norm_eps, norm_main, norm_dtype)
+        g = dx if g_other is None else dx + g_other
+        return cn.gated_residual_bwd_accum_math(
+            branch, residual, gate, post_gain, g, temperature, eps, gate_main, post_main, post_dtype
+        )
+
+
+@pytest.mark.parametrize("with_post_weight", [False, True])
+@pytest.mark.parametrize("used", ["both", "norm", "other"])
+def test_the_residual_and_norm_node_matches_autograd(monkeypatch, with_post_weight, used):
+    """``used``: which of the node's outputs the loss reads: the norm's, the residual's own (its other consumer), or
+    both. An unused norm output leaves the norm weight alone."""
+    monkeypatch.setattr(nwa, "_fwd_kernels", lambda x: _MathFwd)
+    monkeypatch.setattr(nwa, "_flydsl_bwd", lambda x: _MathBwd)
+    monkeypatch.setattr(nwa, "_target_now", lambda param: param.main_grad)
+    gen = torch.Generator().manual_seed(4)
+    t, h, temperature = 40, 96, 0.3
+    branch = torch.randn(t, h, generator=gen).requires_grad_()
+    residual = torch.randn(t, h, generator=gen).requires_grad_()
+    gate = _param((h,), dtype=torch.float32)
+    gate.data.copy_(-0.9 + 0.3 * torch.randn(h, generator=gen))
+    norm_w = _param((h,), dtype=torch.float32)
+    norm_w.data.copy_(torch.randn(h, generator=gen) * 0.1)
+    post_w = None
+    if with_post_weight:
+        post_w = _param((h,), dtype=torch.float32)
+        post_w.data.copy_(torch.randn(h, generator=gen) * 0.1)
+    c_norm, c_other = torch.randn(t, h, generator=gen), torch.randn(t, h, generator=gen)
+
+    def loss(hid, y):
+        out = hid.sum() * 0.0
+        if used != "other":
+            out = out + (y * c_norm).sum()
+        if used != "norm":
+            out = out + (hid * c_other).sum()
+        return out
+
+    post_gain = None if post_w is None else centered_gain(post_w)
+    hid_ref = cn.gated_residual_math(branch, residual, gate, post_gain, temperature, 1e-8)
+    y_ref = cn.centered_norm_math(hid_ref, centered_gain(norm_w), 1e-5)
+    params = (gate, norm_w) + ((post_w,) if with_post_weight else ())
+    want = torch.autograd.grad(loss(hid_ref, y_ref), (branch, residual) + params, allow_unused=True)
+
+    hid, y = nwa._GatedResidualNormAccum.apply(
+        branch, residual, gate, post_w, temperature, 1e-8, norm_w, 1e-5
+    )
+    assert torch.equal(hid, hid_ref) and torch.equal(y, y_ref) and y.grad_fn is hid.grad_fn
+    got = torch.autograd.grad(loss(hid, y), (branch, residual))
+    _close(got[0], want[0], 2e-5)
+    _close(got[1], want[1], 2e-5)
+    _close(gate.main_grad, want[2], 2e-5)
+    assert gate.grad_added_to_main_grad is True
+    if used == "other":
+        assert norm_w.grad_added_to_main_grad is False and torch.count_nonzero(norm_w.main_grad) == 0
+    else:
+        _close(norm_w.main_grad, want[3], 2e-5)
+        assert norm_w.grad_added_to_main_grad is True
+    if with_post_weight:
+        _close(post_w.main_grad, want[4], 2e-5)
+        assert post_w.grad_added_to_main_grad is True
 
 
 # ---- GPU: the Triton post_expert_norm backward ----
@@ -336,3 +430,60 @@ def test_the_centered_norm_module_takes_the_accumulating_path():
     plain = norms.MuseSparkCenteredRMSNorm(cfg, 256).cuda()
     plain(x).sum().backward()
     assert plain.weight.grad is not None and not hasattr(plain.weight, "grad_added_to_main_grad")
+
+
+@needs_gpu
+@pytest.mark.parametrize("kind", ["attn", "mlp"])
+def test_a_linked_residual_and_norm_are_one_node_with_the_same_values(kind):
+    """``link_next_norm`` with the accumulating kernels (gfx1250, a shape both kernel sets take): the residual and
+    the norm after it are one node; outputs, input gradients and the weights' ``main_grad`` equal the unlinked
+    modules' bit for bit. The residual's output is not a view, so Megatron's layer passes the tensor itself on and
+    the norm recognizes it."""
+    make_viewless_tensor = pytest.importorskip("megatron.core.utils").make_viewless_tensor
+    from primus.backends.megatron.core.transformer.muse_spark import norms
+
+    t, h = 4096, 8192
+    probe = torch.empty(t, 1, h, device="cuda", dtype=torch.bfloat16)
+    if not (nwa.kernels_take(probe) and hasattr(nwa._flydsl_bwd(probe), "muse_gated_norm_bwd_accum")):
+        pytest.skip("needs the gfx1250 kernels of Primus and Primus-Turbo")
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    rnd = lambda *shape: torch.randn(*shape, device="cuda", generator=gen)  # noqa: E731
+    branch, residual = rnd(t, 1, h).bfloat16(), rnd(t, 1, h).bfloat16()
+    c_norm, c_other = rnd(t, 1, h) * 1e-3, rnd(t, 1, h) * 1e-4
+    values = [-0.9 + 0.3 * rnd(h), 0.1 * rnd(h), 0.1 * rnd(h)]  # gate, norm weight, post-norm weight
+    starts = [rnd(h) for _ in values]
+    cfg = SimpleNamespace(
+        hidden_size=h,
+        post_norm_eps=1e-8,
+        residual_gate_temperature=0.3,
+        residual_gate_init_value=-0.9,
+        sequence_parallel=False,
+        muse_spark_compile_norms=True,
+        muse_spark_norm_wgrad_accum=True,
+    )
+
+    def run(linked):
+        res = norms.MuseSparkGatedResidual(cfg, kind).cuda().bfloat16().train()  # the gate stays fp32
+        norm = norms.MuseSparkCenteredRMSNorm(cfg, h, eps=1e-5).cuda().bfloat16().train()
+        params = [res.gate, norm.weight] + ([res.post_norm.weight] if kind == "mlp" else [])
+        for param, value, start in zip(params, values, starts):
+            param.data.copy_(value)
+            param.main_grad = start.clone()
+            param.grad_added_to_main_grad = False
+        if linked:
+            norms.link_next_norm(res, norm)
+        b, r = branch.clone().requires_grad_(), residual.clone().requires_grad_()
+        out = res.gated(b, r)
+        # the end of Megatron's TransformerLayer
+        hid = make_viewless_tensor(inp=out, requires_grad=out.requires_grad, keep_graph=True)
+        y = norm(hid)
+        shape = (hid is out, y.grad_fn is out.grad_fn)
+        ((hid.float() * c_other).sum() + (y.float() * c_norm).sum()).backward()
+        assert all(param.grad_added_to_main_grad is True for param in params)
+        return [hid.detach(), y.detach(), b.grad, r.grad] + [param.main_grad for param in params], shape
+
+    separate, shape_separate = run(False)
+    fused, shape_fused = run(True)
+    assert shape_separate == (True, False) and shape_fused == (True, True)
+    assert all(torch.equal(a, b) for a, b in zip(separate, fused))
+    assert all(bool((m != s).any()) for m, s in zip(fused[4:], starts))

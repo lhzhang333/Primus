@@ -47,6 +47,8 @@ from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import 
 from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
     centered_norm_accum,
     gated_residual_accum,
+    gated_residual_norm_accum,
+    kernels_take,
 )
 from primus.backends.megatron.core.transformer.muse_spark.post_expert_norm import (
     fused_rms_norm_available,
@@ -231,7 +233,9 @@ def link_next_norm(residual_module, norm) -> None:
 
     Under ``muse_spark_compile_norms`` the gated residual then runs as one graph with the
     centered norm that consumes its output, and hands that output to ``norm``, which returns
-    it when it is called on the same tensor (any other input runs the norm itself). The
+    it when it is called on the same tensor (any other input runs the norm itself). With
+    ``muse_spark_norm_wgrad_accum`` on gfx1250 the two run as one autograd node of the kernels
+    instead (``norm_wgrad_accum.gated_residual_norm_accum``). The
     reference is kept off the module tree, so no parameter is registered twice."""
     if isinstance(residual_module, MuseSparkGatedResidual) and isinstance(norm, MuseSparkCenteredRMSNorm):
         residual_module.__dict__["_next_norm"] = norm
@@ -311,6 +315,29 @@ class MuseSparkGatedResidual(nn.Module):
             post_weight = getattr(self.post_norm, "weight", None)
             nxt = self.__dict__.get("_next_norm")
             if nxt is not None and _next_norm_weight_ready(nxt, residual):
+                if self.wgrad_accum and nxt.wgrad_accum:
+                    # one node for both (gfx1250 kernels): the weight gradients go into main_grad, and the norm's
+                    # backward adds the residual's other gradient itself
+                    pair = gated_residual_norm_accum(
+                        branch,
+                        residual,
+                        self.gate,
+                        post_weight,
+                        self.temperature,
+                        self.post_norm.eps,
+                        nxt.weight,
+                        nxt.eps,
+                    )
+                    if pair is not None:
+                        nxt.__dict__["_handed_output"] = pair
+                        return pair[0]
+                    if kernels_take(branch):
+                        # the kernels without the pair's backward (an older Primus-Turbo): the two separate nodes
+                        out = gated_residual_accum(
+                            branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
+                        )
+                        if out is not None:
+                            return out
                 post_gain = None if post_weight is None else centered_gain(post_weight)
                 h, y = compiled(gated_residual_norm_math)(
                     branch,

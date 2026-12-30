@@ -112,7 +112,9 @@ class MuseSparkTransformerConfig(TransformerConfig):
     reduce them, instead of one ``add_`` per parameter in Megatron's DDP hook
     (``transformer/muse_spark/norm_wgrad_accum.py``): the Triton ``post_expert_norm`` backward (per-expert and
     post-MoE input-scaled norms on the fused path) and, under ``muse_spark_compile_norms``, the centered norms and
-    the gated residuals (not with ``muse_spark_compile_fuse_next_norm``). Needs Megatron DDP's ``main_grad``;
+    the gated residuals. With ``muse_spark_compile_fuse_next_norm`` a gated residual and the centered norm after it
+    are one node on gfx1250 (its backward adds the residual's two gradients in the norm's kernel, the same values);
+    elsewhere that flag's compiled graph runs without this accumulation. Needs Megatron DDP's ``main_grad``;
     parameters without one take the usual path. Deterministic, but the weight-gradient sums run in another order
     than the paths they replace (last-bit differences). Parsed strictly (``bool_flag``)."""
     muse_spark_router_bf16x3_gemm: bool = False

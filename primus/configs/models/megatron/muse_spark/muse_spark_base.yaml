@@ -79,7 +79,8 @@ muse_spark_fused_centered_norm: true
 # each norm region (gated residuals, o_norm + output gate, Q / K and centered norms) and the
 # expert SwiGLU as one torch.compile graph; overrides the fused_* flags for those regions
 muse_spark_compile_norms: false
-# with compile_norms: also fold each centered norm into the gated residual before it
+# with compile_norms: also fold each centered norm into the gated residual before it (one compiled graph; with
+# norm_wgrad_accum on gfx1250: one autograd node of the kernels, whose backward also adds the residual's gradients)
 muse_spark_compile_fuse_next_norm: false
 # the norm weights' / residual gates' gradients added into main_grad by the backward kernels
 # (post_expert_norm; the compiled centered norms and gated residuals) instead of Megatron's add_

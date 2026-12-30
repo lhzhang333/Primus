@@ -49,7 +49,14 @@ from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import 
     gated_residual_math,
 )
 
-__all__ = ["accum_target", "hand_over", "centered_norm_accum", "gated_residual_accum"]
+__all__ = [
+    "accum_target",
+    "hand_over",
+    "centered_norm_accum",
+    "gated_residual_accum",
+    "gated_residual_norm_accum",
+    "kernels_take",
+]
 
 _FLYDSL_BWD = []
 _FWD_KERNELS = []
@@ -87,6 +94,11 @@ def _flydsl_bwd(x):
         _FLYDSL_BWD.append(kernels)
     kernels = _FLYDSL_BWD[0]
     return kernels if kernels is not None and kernels.muse_norm_bwd_supported(x) else None
+
+
+def kernels_take(x):
+    """Whether the accumulating nodes run rows of ``x`` as the gfx1250 kernels, forward and backward."""
+    return _fwd_kernels(x) is not None and _flydsl_bwd(x) is not None
 
 
 def accum_target(param):
@@ -203,6 +215,71 @@ class _GatedResidualAccum(torch.autograd.Function):
         return d_branch, d_residual, hand_over(gate), d_post, None, None
 
 
+class _GatedResidualNormAccum(torch.autograd.Function):
+    """A gated residual and the centered norm of its output as one node (``norms.link_next_norm``): the forward
+    kernels of ``_GatedResidualAccum`` and ``_CenteredNormAccum``, one after the other (the same values). Its backward
+    gets both gradients of the residual, the norm's and the one of its other consumer (the next gated residual), so
+    Primus-Turbo's centered-norm kernel adds the second as it stores the first: the sum autograd would compute with
+    one more launch and two more passes over the rows, bit for bit; one launch then finishes the three weight
+    gradients. gfx1250 with those kernels only (``gated_residual_norm_accum`` checks)."""
+
+    @staticmethod
+    def forward(ctx, branch, residual, gate, post_weight, temperature, eps, norm_weight, norm_eps):
+        ctx.temperature, ctx.eps, ctx.norm_eps = temperature, eps, norm_eps
+        ctx.set_materialize_grads(False)
+        kernels = _fwd_kernels(branch)
+        h, post_gain = kernels.gated_residual_fwd(branch, residual, gate, post_weight, temperature, eps)
+        y, norm_gain = kernels.centered_norm_fwd(h, norm_weight, norm_eps)
+        ctx.save_for_backward(branch, residual, gate, post_weight, post_gain, h, norm_weight, norm_gain)
+        return h, y
+
+    @staticmethod
+    def backward(ctx, g_h, g_y):
+        branch, residual, gate, post_weight, post_gain, h, norm_weight, norm_gain = ctx.saved_tensors
+        if g_h is None and g_y is None:
+            return (None,) * 8
+        kernels = _flydsl_bwd(branch)
+        post_main = None if post_weight is None else _target_now(post_weight)
+        post_dtype = None if post_weight is None else post_weight.dtype
+        if g_y is None:
+            # the norm's output was not used: the gated residual alone
+            d_branch, d_residual = kernels.muse_gated_residual_bwd_accum(
+                branch,
+                residual,
+                gate,
+                post_gain,
+                g_h,
+                ctx.temperature,
+                ctx.eps,
+                _target_now(gate),
+                post_main,
+                post_dtype,
+            )
+            d_norm = None
+        else:
+            d_branch, d_residual = kernels.muse_gated_norm_bwd_accum(
+                branch,
+                residual,
+                gate,
+                post_gain,
+                h,
+                norm_gain,
+                g_y,
+                g_h,
+                ctx.temperature,
+                ctx.eps,
+                ctx.norm_eps,
+                _target_now(gate),
+                post_main,
+                _target_now(norm_weight),
+                post_dtype,
+                norm_weight.dtype,
+            )
+            d_norm = hand_over(norm_weight)
+        d_post = None if post_weight is None else hand_over(post_weight)
+        return d_branch, d_residual, hand_over(gate), d_post, None, None, d_norm, None
+
+
 def centered_norm_accum(x, weight, eps):
     """``compiled(centered_norm_math)(x, centered_gain(weight), eps)``, its weight gradient added into
     ``weight.main_grad``; None when that buffer is not usable (the caller runs its own path)."""
@@ -219,3 +296,27 @@ def gated_residual_accum(branch, residual, gate, post_weight, temperature, eps):
     if post_weight is not None and accum_target(post_weight) is None:
         return None
     return _GatedResidualAccum.apply(branch, residual, gate, post_weight, temperature, eps)
+
+
+def gated_residual_norm_accum(branch, residual, gate, post_weight, temperature, eps, norm_weight, norm_eps):
+    """``gated_residual_accum(...)`` and ``centered_norm_accum`` of its output with ``norm_weight`` / ``norm_eps``, as
+    one autograd node (``_GatedResidualNormAccum``): returns (the residual, its norm), or None when a ``main_grad``
+    is not usable or the gfx1250 kernels do not take the rows (the caller runs its own path)."""
+    if not (branch.is_cuda and torch.is_grad_enabled()):
+        return None
+    if accum_target(gate) is None or accum_target(norm_weight) is None:
+        return None
+    if post_weight is not None and accum_target(post_weight) is None:
+        return None
+    if _fwd_kernels(branch) is None or not hasattr(_flydsl_bwd(branch), "muse_gated_norm_bwd_accum"):
+        return None
+    if not (
+        residual.shape == branch.shape
+        and residual.dtype == branch.dtype
+        and gate.shape == norm_weight.shape == branch.shape[-1:]
+        and (post_weight is None or post_weight.shape == gate.shape)
+    ):
+        return None
+    return _GatedResidualNormAccum.apply(
+        branch, residual, gate, post_weight, temperature, eps, norm_weight, norm_eps
+    )
